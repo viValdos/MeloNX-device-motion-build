@@ -33,6 +33,100 @@ func mkdir(_ folder: URL) throws {
     try fm.createDirectory(at: folder, withIntermediateDirectories: true)
 }
 
+func verifyLoosePatches() throws {
+    let root = base.appendingPathComponent("Second/Documents", isDirectory: true)
+    let library = ModFolderStore(documents: root, titleID: game)
+    let title = root.appendingPathComponent("mods/contents/\(game)", isDirectory: true)
+    let exefs = title.appendingPathComponent("exefs", isDirectory: true)
+    let patch = exefs.appendingPathComponent("1.0.1.pchtxt")
+    let config = root.appendingPathComponent("games/\(game)/mods.json")
+    let patchData = Data(repeating: 65, count: 330)
+    try mkdir(exefs)
+    try patchData.write(to: patch)
+    let initial = try library.list()
+    try check(initial.rows.map(\.name) == ["1.0.1.pchtxt"] && initial.rows.first?.enabled == true,
+              "Direct exefs/version.pchtxt is an enabled file row, no wrapper required")
+    try check(!fm.fileExists(atPath: config.path), "Discovery leaves the manual installation untouched")
+    let first = initial.rows[0]
+    try rejects("The loose patch cannot move the whole ExeFS folder") { try library.moveOut(first) }
+    try library.setEnabled(false, for: first)
+    try check(try library.list().rows.first?.enabled == false, "Loose patch switch persists through a refresh")
+    let original = incoming.appendingPathComponent("Wide 21'9 Mod", isDirectory: true)
+    try mkdir(original.appendingPathComponent("exefs"))
+    try patchData.write(to: original.appendingPathComponent("exefs/1.0.1.pchtxt"))
+    func importItem(_ item: URL) throws -> String {
+        try library.importItem(item) { _, _ in throw ModFolderStore.Problem("Unexpected ZIP") }
+    }
+    let message = try importItem(original)
+    let recovered = try library.list()
+    try check(message.contains("Already installed") && recovered.rows.count == 1 && recovered.rows[0].name == "Wide 21'9 Mod" &&
+              recovered.rows[0].enabled == false, "Named folder import recovers a matching loose patch name and retains its state")
+    try check(!fm.fileExists(atPath: title.appendingPathComponent("Wide 21'9 Mod").path),
+              "No second copy activated after a manual install")
+    try library.setName("My widescreen mod", for: recovered.rows[0])
+    try check(try library.list().rows.first?.name == "My widescreen mod", "Custom display name survives a scan")
+    try rejects("Blank display name rejected") { try library.setName("  ", for: first) }
+    let neighbor = incoming.appendingPathComponent("Neighbor.ips")
+    try fixture.write(to: neighbor)
+    _ = try importItem(neighbor)
+    _ = try importItem(neighbor)
+    let nearby = try library.list()
+    try check(nearby.rows.count == 2 && nearby.rows.first(where: { $0.name == "Neighbor.ips" })?.enabled == true,
+              "A second patch imports once and stays enabled independently")
+    try check(try Data(contentsOf: patch) == patchData && Data(contentsOf: neighbor) == fixture,
+              "Switches and names leave both files byte-for-byte unchanged")
+    let collision = incoming.appendingPathComponent("1.0.1.pchtxt")
+    try fixture.write(to: collision)
+    try rejects("Different content with the same loose filename must not overwrite data") { _ = try importItem(collision) }
+    try check(try Data(contentsOf: patch) == patchData, "Colliding file leaves the original intact")
+    if let sink = ProcessInfo.processInfo.environment["MELONX_TEST_EXPORT"] {
+        try Data(contentsOf: config).write(to: URL(fileURLWithPath: sink).appendingPathComponent("loose.json"))
+    }
+    let moved = base.appendingPathComponent("Moved/Documents", isDirectory: true)
+    try mkdir(moved.deletingLastPathComponent())
+    try fm.copyItem(at: root, to: moved)
+    let relocated = ModFolderStore(documents: moved, titleID: game)
+    try check(try relocated.list().rows.contains { $0.name == "My widescreen mod" && $0.enabled == false },
+              "A changed app container path preserves the patch name and disabled state")
+    try library.setEnabled(true, for: first)
+    try check(try library.list().rows.first(where: { $0.name == "My widescreen mod" })?.enabled == true,
+              "Re-enabling with an older row keeps the current display name")
+    try mkdir(title.appendingPathComponent("romfs"))
+    let rom = try library.list().rows.first { $0.kind == .payload }!
+    try library.setEnabled(false, for: rom)
+    try check(try library.list().rows.filter { $0.kind == .patch }.allSatisfy { $0.enabled == true },
+              "Loose RomFS does not toggle the loose ExeFS patches")
+    let zip = incoming.appendingPathComponent("Pack.zip")
+    try fixture.write(to: zip)
+    _ = try library.importItem(zip) { _, staging in
+        let payload = staging.appendingPathComponent("Wider Mod/exefs")
+        try mkdir(payload)
+        try mkdir(staging.appendingPathComponent("__MACOSX"))
+        try fixture.write(to: payload.appendingPathComponent("Demo.pchtxt"))
+    }
+    try check(try library.list().rows.contains { $0.name == "Wider Mod" && $0.kind == .named },
+              "ZIP with one named folder preserves its name after extraction")
+    _ = try library.importItem(zip) { _, staging in try mkdir(staging.appendingPathComponent("romfs")) }
+    try check(try library.list().rows.contains { $0.name == "Pack" && $0.enabled == true },
+              "ZIP with root payload takes the archive name")
+    try rejects("ZIP extraction failure is reported") {
+        _ = try library.importItem(zip) { _, _ in throw CocoaError(.fileReadCorruptFile) }
+    }
+    try check(try fm.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasPrefix(".mod-") },
+              "Temporary ZIP and file imports are cleaned up")
+    let nested = incoming.appendingPathComponent("Bundle/Wrapper/Unique/exefs")
+    try mkdir(nested)
+    try fixture.write(to: nested.appendingPathComponent("Unique.ips"))
+    _ = try importItem(incoming.appendingPathComponent("Bundle"))
+    try check(try library.list().rows.contains { $0.name == "Unique" && $0.enabled == true },
+              "Single wrapper folders resolve to the actual named mod")
+    let otherTitle = incoming.appendingPathComponent("Collection/0100abcd1234f000/Wrong/romfs")
+    try mkdir(otherTitle)
+    try rejects("Wrapper belonging to a different title is rejected") {
+        _ = try importItem(incoming.appendingPathComponent("Collection"))
+    }
+}
+
 func verify() throws {
     try mkdir(docs)
     defer { try? fm.removeItem(at: base) }
@@ -48,6 +142,16 @@ func verify() throws {
     let one = try store.list()
     try check(one.rows.count == 1 && one.rows[0].name == "Ocean" && one.rows[0].enabled == true, "Files import with uppercase ID, single mod row")
     try check(try store.directory().lastPathComponent == game.uppercased(), "Uses actual spelling of existing title directory")
+    let decimalStore = ModFolderStore(documents: docs, titleID: "72246491300028416")
+    try check(try decimalStore.list().rows.map(\.name) == ["Ocean"], "Decimal SaveDataOwnerId fallback finds the same hex folder")
+    let numericID = "0100000000001000"
+    try check(try ModFolderStore(documents: docs, titleID: numericID).directory().lastPathComponent == numericID,
+              "Numeric-only 16-digit hex IDs keep leading zeros")
+    for badID in ["0000000000000000", "00000000000000001", "18446744073709551616", "0100abcd1234e00Z", "../somewhere"] {
+        try rejects("Reject malformed title ID \(badID)") {
+            _ = try ModFolderStore(documents: docs, titleID: badID).directory()
+        }
+    }
     try rejects("Ambiguous ID spellings are rejected before writes") {
         _ = try ModFolderStore.match(game, in: [root, contents.appendingPathComponent(game)])
     }
@@ -59,6 +163,7 @@ func verify() throws {
     try store.setEnabled(false, for: one.rows[0])
     let switched = try store.list()
     try check(switched.rows.first?.enabled == false, "Disabled state survives rescan")
+    try check(try decimalStore.list().rows.first?.enabled == false, "Decimal fallback also reads the native hex settings")
     let data = try Data(contentsOf: metadata)
     let json = try JSONSerialization.jsonObject(with: data) as? [String:Any]
     let saved = json?["mods"] as? [[String:Any]]
@@ -115,12 +220,18 @@ func verify() throws {
     try check(damaged.rows.count == 3 && damaged.warning != nil && damaged.rows.allSatisfy { $0.enabled == nil }, "Bad JSON does not hide folders")
     try rejects("Bad JSON cannot be overwritten by a stale switch") { try store.setEnabled(true, for: one.rows[0]) }
     try check(try Data(contentsOf: metadata) == broken, "Bad JSON preserved for recovery")
+    let numericFlag = Data(#"{"mods":[{"path":"other","enabled":1}]}"#.utf8)
+    try numericFlag.write(to: metadata)
+    try check(try store.list().warning != nil, "Numeric flags rejected by the native loader are reported")
+    try rejects("Numeric flags cannot be overwritten by a stale switch") { try store.setEnabled(true, for: one.rows[0]) }
+    try check(try Data(contentsOf: metadata) == numericFlag, "Invalid numeric flag preserved")
     if !fm.fileExists(atPath: contents.appendingPathComponent(game).path) {
         try mkdir(contents.appendingPathComponent(game))
         try rejects("Two case variants are ambiguous and cannot be silently merged") { _ = try store.directory() }
     } else {
         print("SKIP  Two simultaneous ID spellings require a case-sensitive filesystem")
     }
+    try verifyLoosePatches()
     print("Completed \(count) checks.")
 }
 

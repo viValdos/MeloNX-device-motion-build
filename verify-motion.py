@@ -6,9 +6,11 @@ The Swift tests use sensor/bridge test doubles, not real Apple hardware.
 No files in the repository are modified. Python standard library only.
 """
 import argparse
+import hashlib
 import json
 import math
 import pathlib
+import plistlib
 import re
 import subprocess
 import tempfile
@@ -39,6 +41,8 @@ def static_checks(repo):
     assert "deviceMotionUpdateInterval = 1.0 / 60.0" in current
     base_controller = (repo / (APP + "Core/Controllers/BaseController.swift")).read_text()
     assert "motionSubmitInterval: UInt64 = 10_000_000" in base_controller
+    assert "let motionHub = DeviceMotionHub.shared" in base_controller and "CMMotionManager()" not in base_controller
+    assert "motionHub.start(motionClientID)" in current and "motionHub.stop(motionClientID)" in current
 
     # Evaluate the actual landscape coordinate expressions on basis vectors.
     for orientation, expected in {
@@ -63,8 +67,17 @@ def static_checks(repo):
     assert any(s.startswith("Auto uses controller motion when supported") for s in catalog["strings"])
     subprocess.run(["git", "diff", "--check"], cwd=repo, check=True)
     changed = subprocess.check_output(["git", "diff", BASE, "--name-only"], cwd=repo, text=True).splitlines()
-    assert changed and all(p.startswith(APP) and (p.endswith(".swift") or p.endswith(".xcstrings")) for p in changed)
-    print("PASS: string catalog, patch whitespace, Swift/UI-only change boundary")
+    plist = APP + "Info.plist"
+    loader = "src/Ryujinx.HLE/HOS/ModLoader.cs"
+    assert changed and all(p == loader or p.startswith(APP) and (p.endswith(".swift") or p.endswith(".xcstrings") or p == plist) for p in changed)
+    # Pin the complete native mod loader after applying the individual switch patch.
+    # No other native source file may change.
+    assert hashlib.sha256((repo / loader).read_bytes()).hexdigest() == "16b834cfc48b612dbe5bc71a325b46c4f55da5c8f70f421fa51d2c67f6e2ff58"
+    expected = plistlib.loads(original(plist).encode())
+    expected["LSApplicationQueriesSchemes"].append("shareddocuments")
+    expected["NSMotionUsageDescription"] = "MeloNX uses your device’s motion for tilt and gyro controls while a game is running."
+    assert plistlib.loads((repo / plist).read_bytes()) == expected
+    print("PASS: string catalog, whitespace, Swift/UI files, two expected plist changes and pinned ModLoader")
 
 
 STUBS = r'''
@@ -97,6 +110,7 @@ final class CMDeviceMotion {
 }
 final class GCMotion {
     var hasRotationRate = false
+    var sensorsRequireManualActivation = true
     var sensorsActive = false
     var valueChangedHandler: ((GCMotion) -> Void)?
     var acceleration = SensorVector()
@@ -128,14 +142,22 @@ final class BaseController {
     var isActive = true
     let pointer = UnsafeMutableRawPointer(bitPattern: 1)!
     var orientation = UIDeviceOrientation.landscapeLeft
-    let motionOperation = OperationQueue()
+    let motionClientID = UUID()
     let motionQueue = DispatchQueue(label: "motion-regression")
-    let motionManager = CMMotionManager()
+    let motionManager: CMMotionManager
+    let motionHub: DeviceMotionHub
+    init(sensor: CMMotionManager = CMMotionManager(), hub: DeviceMotionHub? = nil) {
+        motionManager = sensor
+        motionHub = hub ?? DeviceMotionHub(sensor: sensor)
+    }
     let motionSubmitInterval: UInt64 = 10_000_000
     var lastMotionSubmit: UInt64 = 0
     var motionGeneration: UInt64 = 0
     var motionSource: MotionSource?
-    func drain() { motionQueue.sync {} }
+    func drain() {
+        _ = motionHub.isActive(motionClientID)
+        motionQueue.sync {}
+    }
 }
 final class ControllerMappingStore {
     static let shared = ControllerMappingStore()
@@ -144,7 +166,10 @@ final class ControllerMappingStore {
 }
 enum Ryujinx {
     static var samples: [(Int, SIMD3<Float>)] = []
+    static let lock = NSLock()
     static func setGamepadMotion(_ id: UnsafeMutableRawPointer?, motionType: Int, axis: SIMD3<Float>) {
+        lock.lock()
+        defer { lock.unlock() }
         samples.append((motionType, axis))
     }
 }
@@ -275,6 +300,12 @@ controller.drain()
 require(Ryujinx.samples.isEmpty, "reject both old callback types after stop")
 controller.setupMotion()
 require(hardware.sensorsActive, "resume")
+hardware.sensorsActive = false
+controller.setupMotion()
+require(hardware.sensorsActive, "restart controller sensors after a platform interruption")
+hardware.valueChangedHandler = nil
+controller.setupMotion()
+require(hardware.valueChangedHandler != nil, "reinstall a lost controller handler")
 store.current.deviceMotionMode = .always
 controller.setupMotion()
 controller.motionManager.handler?(nil, NSError(domain: "test", code: 1))
@@ -324,6 +355,49 @@ paused.drain()
 require(!interrupted.motionManager.isDeviceMotionActive && interrupted.motionManager.starts == 3, "persistent errors are bounded")
 require(!paused.motionManager.isDeviceMotionActive && paused.motionManager.starts == 1, "pause cancels a delayed restart")
 print("PASS: platform interruption, single retry, cancellation on stop, no retry loop")
+
+let sensor = CMMotionManager()
+let hub = DeviceMotionHub(sensor: sensor)
+let first = BaseController(sensor: sensor, hub: hub)
+let second = BaseController(sensor: sensor, hub: hub)
+first.setupMotion()
+second.setupMotion()
+require(sensor.starts == 1 && hub.isActive(first.motionClientID) && hub.isActive(second.motionClientID),
+        "two players share a single sensor start")
+let firstSession = sensor.handler!
+Ryujinx.samples.removeAll()
+firstSession(sample, nil)
+first.drain()
+second.drain()
+require(Ryujinx.samples.count == 4, "both players receive both vectors")
+first.stopMotion()
+require(sensor.isDeviceMotionActive && !hub.isActive(first.motionClientID), "stop one player and keep the other running")
+Ryujinx.samples.removeAll()
+firstSession(sample, nil)
+first.drain()
+second.drain()
+require(Ryujinx.samples.count == 2, "only the remaining player receives motion")
+second.stopMotion()
+require(!sensor.isDeviceMotionActive, "last player stops the shared sensor")
+second.setupMotion()
+Ryujinx.samples.removeAll()
+firstSession(sample, nil)
+firstSession(nil, transientError)
+second.drain()
+require(Ryujinx.samples.isEmpty && sensor.starts == 2 && sensor.isDeviceMotionActive, "stale session callbacks ignored")
+first.setupMotion()
+sensor.handler?(nil, transientError)
+first.drain()
+second.drain()
+require(first.motionSource == nil && second.motionSource == nil, "an error reaches all active players")
+second.stopMotion()
+let retryDeadline = Date().addingTimeInterval(5)
+while Date() < retryDeadline && !hub.isActive(first.motionClientID) { Thread.sleep(forTimeInterval: 0.02) }
+first.drain()
+second.drain()
+require(sensor.starts == 3 && !hub.isActive(second.motionClientID), "only active players return after retry")
+first.stopMotion()
+print("PASS: shared phone sensor, independent stop and resume, stale session and error recovery")
 '''
 
 

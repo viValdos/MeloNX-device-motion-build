@@ -1,18 +1,33 @@
 diff --git a/src/MeloNX/MeloNX/Core/Controllers/BaseController.swift b/src/MeloNX/MeloNX/Core/Controllers/BaseController.swift
-index f172eb6d0ed1aa4b7c3c270239daaa47cb676663..33f4b33a2ed5d99b3c5577d6e8ec979b053af5ec 100644
+index f172eb6d0ed1aa4b7c3c270239daaa47cb676663..2ed12aab909fda3f7239f1031c4f3508362828f8 100644
 --- a/src/MeloNX/MeloNX/Core/Controllers/BaseController.swift
 +++ b/src/MeloNX/MeloNX/Core/Controllers/BaseController.swift
-@@ -33,9 +33,6 @@ class BaseController: Equatable, Identifiable {
+@@ -32,10 +32,7 @@ class BaseController: Equatable, Identifiable {
+     
      // Motion
      var orientation: UIDeviceOrientation = UIDevice.current.orientation == .unknown ? .landscapeLeft : UIDevice.current.orientation
-     let motionOperation = OperationQueue()
+-    let motionOperation = OperationQueue()
 -    var lastAccel = SIMD3<Float>(repeating: 0)
 -    var lastGyro = SIMD3<Float>(repeating: 0)
 -    let filterAlpha: Float = 0.05
++    let motionClientID = UUID()
      let motionSubmitInterval: UInt64 = 10_000_000 // 100Hz, in nanoseconds
      var lastMotionSubmit: UInt64 = 0
      // Accessed only on motionQueue.
-@@ -81,9 +78,9 @@ class BaseController: Equatable, Identifiable {
+@@ -43,7 +40,7 @@ class BaseController: Equatable, Identifiable {
+     var motionSource: MotionSource?
+     
+     private var rumbleController: RumbleController?
+-    var motionManager = CMMotionManager()
++    let motionHub = DeviceMotionHub.shared
+     
+     var inputQueue: DispatchQueue
+     var motionQueue: DispatchQueue
+@@ -77,13 +74,12 @@ class BaseController: Equatable, Identifiable {
+         
+         self.inputQueue = DispatchQueue(label: queueLabel, qos: .userInteractive)
+         self.motionQueue = DispatchQueue(label: queueLabel + ".motion", qos: .userInitiated)
+-        self.motionOperation.maxConcurrentOperationCount = 1
          
      }
      
@@ -49,10 +64,79 @@ index 2a6b3c7246d235a37caed099413b4d6393247065..243892aa2b34da3461335504ac06e3c3
                  playerIndex += 1
              }
 diff --git a/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift b/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
-index fed7cb837d2ea90397833bf67b475d4b4856a41c..fa84246e929c30486bc1096140e5b6de408a57eb 100644
+index fed7cb837d2ea90397833bf67b475d4b4856a41c..02ec0740e611930c985c8532a82a2da9cb49e66e 100644
 --- a/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
 +++ b/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
-@@ -39,7 +39,14 @@ extension BaseController {
+@@ -10,8 +10,67 @@ import CoreMotion
+ import GameController
+ import UIKit
+ 
++// Core Motion recommends a single CMMotionManager per process. Each active
++// player subscribes independently, including when a second pad uses fallback.
++nonisolated final class DeviceMotionHub: @unchecked Sendable {
++    typealias Listener = (CMDeviceMotion?, Error?) -> Void
++    static let shared = DeviceMotionHub()
++    private let sensor: CMMotionManager
++    private let delivery = OperationQueue()
++    private let state = DispatchQueue(label: "com.stossy11.MeloNX.phone-motion", qos: .userInitiated)
++    private var listeners: [UUID: Listener] = [:]
++    private var generation: UInt64 = 0
++
++    init(sensor: CMMotionManager = CMMotionManager()) {
++        self.sensor = sensor
++        delivery.maxConcurrentOperationCount = 1
++        delivery.qualityOfService = .userInitiated
++    }
++
++    var isAvailable: Bool { state.sync { sensor.isDeviceMotionAvailable } }
++
++    func isActive(_ id: UUID) -> Bool {
++        state.sync { listeners[id] != nil && sensor.isDeviceMotionActive }
++    }
++
++    func start(_ id: UUID, listener: @escaping Listener) {
++        state.sync {
++            listeners[id] = listener
++            guard !sensor.isDeviceMotionActive else { return }
++            generation &+= 1
++            let session = generation
++            sensor.deviceMotionUpdateInterval = 1.0 / 60.0
++            sensor.startDeviceMotionUpdates(to: delivery) { [weak self] data, error in
++                self?.state.async { [weak self] in
++                    guard let self, self.generation == session else { return }
++                    let current = self.listeners.values
++                    if error != nil {
++                        self.listeners.removeAll()
++                        self.endSession()
++                    }
++                    // Listeners enqueue on the individual controllers' motion queues.
++                    for receive in current { receive(data, error) }
++                }
++            }
++        }
++    }
++
++    func stop(_ id: UUID) {
++        state.sync {
++            if listeners.removeValue(forKey: id) != nil && listeners.isEmpty {
++                endSession()
++            }
++        }
++    }
++
++    private func endSession() {
++        generation &+= 1
++        sensor.stopDeviceMotionUpdates()
++    }
++}
++
+ extension BaseController {
+-    enum MotionSource {
++    nonisolated enum MotionSource {
+         case controller, device
+     }
+ 
+@@ -39,7 +98,16 @@ extension BaseController {
  
          motionQueue.sync {
              guard isActive else { return }
@@ -60,24 +144,37 @@ index fed7cb837d2ea90397833bf67b475d4b4856a41c..fa84246e929c30486bc1096140e5b6de
 +            if let source, motionSource == source {
 +                // A platform interruption can end delivery without changing our selection.
 +                switch source {
-+                case .device where motionManager.isDeviceMotionActive: return
-+                case .controller where nativeController?.motion?.valueChangedHandler != nil: return
++                case .device where motionHub.isActive(motionClientID): return
++                case .controller:
++                    if let motion = nativeController?.motion, motion.valueChangedHandler != nil,
++                       !motion.sensorsRequireManualActivation || motion.sensorsActive { return }
 +                default: break
 +                }
 +            }
  
              stopMotionUpdates()
  
-@@ -82,7 +89,7 @@ extension BaseController {
+@@ -49,7 +117,7 @@ extension BaseController {
+                 motionSource = .controller
+                 startControllerMotion(motion, generation: motionGeneration)
+             case .device:
+-                guard motionManager.isDeviceMotionAvailable else { return }
++                guard motionHub.isAvailable else { return }
+                 motionSource = .device
+                 startDeviceMotion(generation: motionGeneration)
+             case nil:
+@@ -82,15 +150,23 @@ extension BaseController {
          motion.sensorsActive = true
      }
  
 -    private func startDeviceMotion(generation: UInt64) {
+-        motionManager.deviceMotionUpdateInterval = 1.0 / 60.0 // 60Hz
+-        motionManager.startDeviceMotionUpdates(to: motionOperation) { [weak self] (data, error) in
 +    private func startDeviceMotion(generation: UInt64, canRetry: Bool = true) {
-         motionManager.deviceMotionUpdateInterval = 1.0 / 60.0 // 60Hz
-         motionManager.startDeviceMotionUpdates(to: motionOperation) { [weak self] (data, error) in
++        motionHub.start(motionClientID) { [weak self] (data, error) in
              guard let self = self else { return }
-@@ -91,6 +98,15 @@ extension BaseController {
+ 
+             if error != nil {
                  self.motionQueue.async { [weak self] in
                      guard let self, self.motionGeneration == generation else { return }
                      self.stopMotionUpdates()
@@ -86,13 +183,24 @@ index fed7cb837d2ea90397833bf67b475d4b4856a41c..fa84246e929c30486bc1096140e5b6de
 +                    let retryGeneration = self.motionGeneration
 +                    self.motionQueue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
 +                        guard let self, self.isActive, self.motionGeneration == retryGeneration,
-+                              self.motionSource == nil, self.motionManager.isDeviceMotionAvailable else { return }
++                              self.motionSource == nil, self.motionHub.isAvailable else { return }
 +                        self.motionSource = .device
 +                        self.startDeviceMotion(generation: retryGeneration, canRetry: false)
 +                    }
                  }
                  return
              }
+@@ -127,9 +203,7 @@ extension BaseController {
+         nativeController?.motion?.valueChangedHandler = nil
+         nativeController?.motion?.sensorsActive = false
+         
+-        if motionManager.isDeviceMotionActive {
+-            motionManager.stopDeviceMotionUpdates()
+-        }
++        motionHub.stop(motionClientID)
+ 
+         // The native driver retains its last sample until another is submitted.
+         Ryujinx.setGamepadMotion(pointer, motionType: 1, axis: .zero)
 diff --git a/src/MeloNX/MeloNX/Core/Models/ControllerMapping.swift b/src/MeloNX/MeloNX/Core/Models/ControllerMapping.swift
 index 763094601fec56bc23f4f540997ece1338d59c96..21759191d57dc8b2a341dd20009822bebf1d9497 100644
 --- a/src/MeloNX/MeloNX/Core/Models/ControllerMapping.swift
