@@ -1,6 +1,4 @@
-# Optional GitHub Actions build. Not executed or uploaded by Codex.
-# Put this at .github/workflows/build-melonx.yml in a small build repository.
-# Put melonx-device-motion.patch and verify-motion.py at that repository's root.
+# Manual test build. Apply the two follow-up patches to the original motion build.
 name: Build MeloNX device motion
 
 on:
@@ -19,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Get the inspected MeloNX revision and apply the patch
+      - name: Get MeloNX 2.7 and apply the motion, mod and controller patches
         shell: bash
         run: |
           set -euo pipefail
@@ -29,6 +27,11 @@ jobs:
           git -C source checkout --detach FETCH_HEAD
           git -C source apply --check "$GITHUB_WORKSPACE/melonx-device-motion.patch"
           git -C source apply "$GITHUB_WORKSPACE/melonx-device-motion.patch"
+          for patch in melonx-mod-manager.patch melonx-controller-fixes.patch; do
+            git -C source apply --check --whitespace=error "$GITHUB_WORKSPACE/$patch"
+            git -C source apply --whitespace=error "$GITHUB_WORKSPACE/$patch"
+          done
+          git -C source add -N src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift
 
       - name: Install the repository's .NET SDK
         uses: actions/setup-dotnet@v6
@@ -43,6 +46,17 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           dotnet --info
           python3 verify-motion.py source
+
+      - name: Test mod folder discovery, copying, recovery and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mod-tests"
+          cp verify-mods.swift "$RUNNER_TEMP/mod-tests/main.swift"
+          xcrun swiftc -swift-version 5 -default-isolation MainActor \
+            source/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift \
+            "$RUNNER_TEMP/mod-tests/main.swift" -o "$RUNNER_TEMP/mod-tests/test-mods"
+          "$RUNNER_TEMP/mod-tests/test-mods"
 
       # Must run AFTER verify-motion.py: that script runs `git diff --check` and
       # requires that only Swift/xcstrings files differ from the base commit.
