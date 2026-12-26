@@ -3,6 +3,12 @@ name: Build MeloNX device motion
 
 on:
   workflow_dispatch:
+    inputs:
+      checks_only:
+        description: Run tests including the iPhone Simulator without packaging an IPA
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,6 +94,7 @@ jobs:
       # Fallback: if every download fails, put the same .nupkg in this repository
       # at vendor/Ryujinx.LibHac.0.21.0-alpha.129.nupkg (it is hash-checked too).
       - name: Provide Ryujinx.LibHac from a verified local feed
+        if: ${{ !inputs.checks_only }}
         working-directory: source
         shell: bash
         env:
@@ -189,6 +196,7 @@ jobs:
           PY
 
       - name: Build using the repository's Xcode scheme and its .NET build target
+        if: ${{ !inputs.checks_only }}
         working-directory: source
         shell: bash
         run: |
@@ -203,6 +211,7 @@ jobs:
             build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Package an unsigned IPA for later signing
+        if: ${{ !inputs.checks_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -230,6 +239,7 @@ jobs:
           /usr/bin/zip -qry "$GITHUB_WORKSPACE/MeloNX-device-motion-unsigned.ipa" Payload
 
       - name: Save the unsigned IPA
+        if: ${{ !inputs.checks_only }}
         uses: actions/upload-artifact@v7
         with:
           name: MeloNX-device-motion-unsigned
@@ -238,18 +248,21 @@ jobs:
           retention-days: 7
 
       - name: Exercise the mod sheet in an iPhone Simulator
-        timeout-minutes: 8
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
-          python3 verify-ios.py source 2>&1 | tee "$GITHUB_WORKSPACE/simulator.log"
+          python3 -u verify-ios.py source 2>&1 | tee "$GITHUB_WORKSPACE/simulator.log"
 
       - name: Save the simulator log
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: MeloNX-simulator-log
-          path: simulator.log
+          path: |
+            simulator.log
+            MeloNX-Selection.*
+            MeloNX-Paste.*
           if-no-files-found: ignore
           retention-days: 7
 
