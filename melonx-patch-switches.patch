@@ -1,5 +1,5 @@
 diff --git a/src/Ryujinx.HLE/HOS/ModLoader.cs b/src/Ryujinx.HLE/HOS/ModLoader.cs
-index 50d557fa62a848b089a5c4f2b92ec573dc3c9cd5..52d5b37ac6bcc72ca73a9f0cf60f6aa496631f33 100644
+index 50d557fa62a848b089a5c4f2b92ec573dc3c9cd5..515979a7f0af6833b044b626c9f3ac5d8ac82056 100644
 --- a/src/Ryujinx.HLE/HOS/ModLoader.cs
 +++ b/src/Ryujinx.HLE/HOS/ModLoader.cs
 @@ -50,12 +50,20 @@ namespace Ryujinx.HLE.HOS
@@ -58,7 +58,7 @@ index 50d557fa62a848b089a5c4f2b92ec573dc3c9cd5..52d5b37ac6bcc72ca73a9f0cf60f6aa4
 +            modMetadata.Mods.RemoveAll(entry => string.IsNullOrEmpty(entry?.Path));
 +            foreach (Mod entry in modMetadata.Mods)
 +            {
-+                if (entry.Path.StartsWith("./mods/contents/", StringComparison.Ordinal))
++                if (entry.Path.StartsWith("./mods/contents/", StringComparison.OrdinalIgnoreCase))
 +                {
 +                    entry.Path = Path.Combine(AppDataManager.BaseDirPath, entry.Path[2..].Replace('/', Path.DirectorySeparatorChar));
 +                }

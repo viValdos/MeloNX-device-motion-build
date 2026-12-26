@@ -109,10 +109,10 @@ index 5272ad6b897de3bc4a36f4a9d7720276f8eb4a6c..7563018d3e0e742ce7e284fd7889bf95
  	<key>UIApplicationSceneManifest</key>
 diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..1d648f3ad8f3cdbc3a3d057179143162f14477e0
+index 0000000000000000000000000000000000000000..39e85974f13a270b2052219f803590b90f36d269
 --- /dev/null
 +++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,375 @@
 +//
 +//  ModFolderStore.swift
 +//  MeloNX
@@ -241,14 +241,24 @@ index 0000000000000000000000000000000000000000..1d648f3ad8f3cdbc3a3d057179143162
 +        return (json, mods)
 +    }
 +
++    // Files can return /private/var/... even if the app opened /var/..., and
++    // the whole container can move. Build the key from the known mod layout.
++    // A row is either a child of the title directory or a child of its ExeFS.
++    static func portablePath(for url: URL) -> String? {
++        let parts = url.pathComponents
++        let loose = url.deletingLastPathComponent().lastPathComponent.lowercased() == "exefs"
++        let tail = Array(parts.suffix(loose ? 5 : 4))
++        guard tail.count == (loose ? 5 : 4), tail[0] == "mods", tail[1].lowercased() == "contents",
++              tail[2].utf8.count == 16, tail[2].allSatisfy(\.isHexDigit) else { return nil }
++        return "./" + tail.joined(separator: "/")
++    }
++
 +    private func paths(for url: URL) -> [String] {
-+        // The container UUID may change on update. Also keep absolute paths
-+        // readable by older loaders, including both iOS /var spellings.
++        // Also keep absolute paths readable by older loaders, including both
++        // iOS /var spellings.
 +        let path = url.path
 +        var keys: [String] = []
-+        if path.hasPrefix(documents.path + "/") {
-+            keys.append("." + String(path.dropFirst(documents.path.count)))
-+        }
++        if let portable = Self.portablePath(for: url) { keys.append(portable) }
 +        keys.append(path)
 +        if path.hasPrefix("/var/") { keys.append("/private" + path) }
 +        if path.hasPrefix("/private/var/") { keys.append(String(path.dropFirst(8))) }
@@ -334,7 +344,10 @@ index 0000000000000000000000000000000000000000..1d648f3ad8f3cdbc3a3d057179143162
 +            throw Problem("The mod changed. Refresh and try again.")
 +        }
 +        var (json, records) = try metadata()
-+        let paths = paths(for: row.url)
++        let paths = paths(for: fresh.url)
++        guard paths.first?.hasPrefix("./") == true else {
++            throw Problem("Could not identify the mod inside this title folder. Refresh and try again.")
++        }
 +        records.removeAll { paths.contains($0["path"] as? String ?? "") }
 +        for path in paths {
 +            records.append(["name": name ?? fresh.name, "path": path, "enabled": enabled ?? current])

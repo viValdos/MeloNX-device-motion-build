@@ -44,6 +44,11 @@ func verifyLoosePatches() throws {
     try mkdir(exefs)
     try patchData.write(to: patch)
     let initial = try library.list()
+    let relativeKey = "./mods/contents/\(game)/exefs/1.0.1.pchtxt"
+    let privateAlias = URL(fileURLWithPath: "/private/var/mobile/Containers/Old/Documents/" + String(relativeKey.dropFirst(2)))
+    let newAlias = URL(fileURLWithPath: "/var/mobile/Containers/New/Documents/" + String(relativeKey.dropFirst(2)))
+    try check(ModFolderStore.portablePath(for: privateAlias) == relativeKey &&
+              ModFolderStore.portablePath(for: newAlias) == relativeKey, "iOS container aliases give the same portable file key")
     try check(initial.rows.map(\.name) == ["1.0.1.pchtxt"] && initial.rows.first?.enabled == true,
               "Direct exefs/version.pchtxt is an enabled file row, no wrapper required")
     try check(!fm.fileExists(atPath: config.path), "Discovery leaves the manual installation untouched")
@@ -79,14 +84,28 @@ func verifyLoosePatches() throws {
     try fixture.write(to: collision)
     try rejects("Different content with the same loose filename must not overwrite data") { _ = try importItem(collision) }
     try check(try Data(contentsOf: patch) == patchData, "Colliding file leaves the original intact")
+    let originalData = try Data(contentsOf: config)
+    let json = try JSONSerialization.jsonObject(with: originalData) as? [String:Any]
+    let records = json?["mods"] as? [[String:Any]]
+    try check(records?.contains(where: { $0["path"] as? String == relativeKey && $0["enabled"] as? Bool == false &&
+                                     $0["name"] as? String == "My widescreen mod" }) == true,
+              "Portable setting is present for the exact loose patch")
     if let sink = ProcessInfo.processInfo.environment["MELONX_TEST_EXPORT"] {
-        try Data(contentsOf: config).write(to: URL(fileURLWithPath: sink).appendingPathComponent("loose.json"))
+        try originalData.write(to: URL(fileURLWithPath: sink).appendingPathComponent("loose.json"))
     }
     let moved = base.appendingPathComponent("Moved/Documents", isDirectory: true)
     try mkdir(moved.deletingLastPathComponent())
     try fm.copyItem(at: root, to: moved)
     let relocated = ModFolderStore(documents: moved, titleID: game)
-    try check(try relocated.list().rows.contains { $0.name == "My widescreen mod" && $0.enabled == false },
+    try check(try Data(contentsOf: moved.appendingPathComponent("games/\(game)/mods.json")) == originalData,
+              "Metadata copied to the moved app container")
+    let movedList = try relocated.list()
+    if movedList.warning != nil || movedList.rows.first(where: { $0.url.lastPathComponent == "1.0.1.pchtxt" })?.enabled != false {
+        print("Fixture status", movedList.warning ?? "readable", movedList.rows.map {
+            [ModFolderStore.portablePath(for: $0.url) ?? "missing key", $0.name, String(describing: $0.enabled)]
+        })
+    }
+    try check(movedList.rows.contains { $0.name == "My widescreen mod" && $0.enabled == false },
               "A changed app container path preserves the patch name and disabled state")
     try library.setEnabled(true, for: first)
     try check(try library.list().rows.first(where: { $0.name == "My widescreen mod" })?.enabled == true,
@@ -169,6 +188,8 @@ func verify() throws {
     let saved = json?["mods"] as? [[String:Any]]
     try check(json?["extra"] as? Int == 42 && saved?.first?["path"] as? String == "other", "Unrelated metadata retained")
     try check(saved?.contains(where: { $0["path"] as? String == ocean.path && $0["enabled"] as? Bool == false }) == true, "Native metadata keys and absolute parent path")
+    try check(saved?.contains(where: { $0["path"] as? String == "./mods/contents/\(game.uppercased())/Ocean" &&
+                             $0["enabled"] as? Bool == false }) == true, "Portable named folder key preserves title ID spelling")
     try check(try Data(contentsOf: old) == fixture, "Original Swift-only settings left untouched")
     if let sink = ProcessInfo.processInfo.environment["MELONX_TEST_EXPORT"] {
         let out = URL(fileURLWithPath: sink, isDirectory: true)

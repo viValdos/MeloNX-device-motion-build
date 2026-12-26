@@ -72,7 +72,7 @@ def static_checks(repo):
     assert changed and all(p == loader or p.startswith(APP) and (p.endswith(".swift") or p.endswith(".xcstrings") or p == plist) for p in changed)
     # Pin the complete native mod loader after applying the individual switch patch.
     # No other native source file may change.
-    assert hashlib.sha256((repo / loader).read_bytes()).hexdigest() == "16b834cfc48b612dbe5bc71a325b46c4f55da5c8f70f421fa51d2c67f6e2ff58"
+    assert hashlib.sha256((repo / loader).read_bytes()).hexdigest() == "2750a4c160fdbe93492cfe6a172dcc8912b60c3cf578662128b4fd39000d51ef"
     expected = plistlib.loads(original(plist).encode())
     expected["LSApplicationQueriesSchemes"].append("shareddocuments")
     expected["NSMotionUsageDescription"] = "MeloNX uses your device’s motion for tilt and gyro controls while a game is running."
