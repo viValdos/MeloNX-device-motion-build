@@ -1,4 +1,4 @@
-# Manual test build. Apply the two follow-up patches to the original motion build.
+# Manual test build for MeloNX 2.7 with mod, add-on and controller fixes.
 name: Build MeloNX device motion
 
 on:
@@ -17,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Get MeloNX 2.7 and apply the motion, mod and controller patches
+      - name: Get MeloNX 2.7 and apply the test patches
         shell: bash
         run: |
           set -euo pipefail
@@ -36,11 +36,11 @@ jobs:
           git -C source checkout --detach "$revision"
           git -C source apply --check "$GITHUB_WORKSPACE/melonx-device-motion.patch"
           git -C source apply "$GITHUB_WORKSPACE/melonx-device-motion.patch"
-          for patch in melonx-mod-manager.patch melonx-controller-fixes.patch; do
+          for patch in melonx-mod-manager.patch melonx-patch-switches.patch melonx-addon-fixes.patch melonx-controller-fixes.patch; do
             git -C source apply --check --whitespace=error "$GITHUB_WORKSPACE/$patch"
             git -C source apply --whitespace=error "$GITHUB_WORKSPACE/$patch"
           done
-          git -C source add -N src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift
+          git -C source add -N src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/{ModFolderStore,AddonFileStore}.swift
 
       - name: Install the repository's .NET SDK
         uses: actions/setup-dotnet@v6
@@ -65,10 +65,16 @@ jobs:
           xcrun swiftc -swift-version 5 -default-isolation MainActor \
             source/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift \
             "$RUNNER_TEMP/mod-tests/main.swift" -o "$RUNNER_TEMP/mod-tests/test-mods"
+          export MELONX_TEST_EXPORT="$RUNNER_TEMP/mod-tests/swift-export"
           "$RUNNER_TEMP/mod-tests/test-mods"
+          python3 verify-loader.py source
+
+      - name: Test update and DLC file handling
+        shell: bash
+        run: python3 verify-addons.py source
 
       # Must run AFTER verify-motion.py: that script runs `git diff --check` and
-      # requires that only Swift/xcstrings files differ from the base commit.
+      # limits source changes to Swift, strings, the pinned loader and two app plist changes.
       #
       # The pinned upstream revision needs Ryujinx.LibHac 0.21.0-alpha.129, which
       # only ever lived on a custom feed that no longer serves it (nuget.org's
@@ -198,6 +204,10 @@ jobs:
           set -euo pipefail
           app="$RUNNER_TEMP/MeloNXDerivedData/Build/Products/Release-iphoneos/MeloNX.app"
           test -d "$app"
+          test -x "$app/MeloNX"
+          test -s "$app/Frameworks/Ryujinx.Library.dylib"
+          plutil -extract NSMotionUsageDescription raw "$app/Info.plist" | grep -q 'gyro'
+          plutil -extract LSApplicationQueriesSchemes json "$app/Info.plist" | grep -q 'shareddocuments'
           mkdir -p "$RUNNER_TEMP/MeloNXPackage/Payload"
           ditto "$app" "$RUNNER_TEMP/MeloNXPackage/Payload/MeloNX.app"
           cd "$RUNNER_TEMP/MeloNXPackage"
