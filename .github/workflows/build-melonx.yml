@@ -18,12 +18,14 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 120
     steps:
-      - name: Read build files
+      - &checkout
+        name: Read build files
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Get MeloNX 2.7 and apply the test patches
+      - &prepare
+        name: Get MeloNX 2.7 and apply the test patches
         shell: bash
         run: |
           set -euo pipefail
@@ -84,7 +86,7 @@ jobs:
         run: python3 verify-session.py source
 
       # Must run AFTER verify-motion.py: that script runs `git diff --check` and
-      # limits source changes to Swift, strings, the pinned loader and two app plist changes.
+      # limits changes to Swift, strings, pinned native mod files and two app plist changes.
       #
       # The pinned upstream revision needs Ryujinx.LibHac 0.21.0-alpha.129, which
       # only ever lived on a custom feed that no longer serves it (nuget.org's
@@ -247,11 +249,30 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Save the build log
+        if: always() && !inputs.checks_only
+        uses: actions/upload-artifact@v7
+        with:
+          name: MeloNX-build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  simulator:
+    # Use a clean Mac with a stable iPhone runtime. A slow simulator should
+    # have a separate status from packaging the unsigned IPA.
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 27
+    steps:
+      - *checkout
+      - *prepare
       - name: Exercise the mod sheet in an iPhone Simulator
-        timeout-minutes: 15
+        timeout-minutes: 24
         shell: bash
         run: |
           set -euo pipefail
+          xcodebuild -version
           python3 -u verify-ios.py source 2>&1 | tee "$GITHUB_WORKSPACE/simulator.log"
 
       - name: Save the simulator log
@@ -263,14 +284,5 @@ jobs:
             simulator.log
             MeloNX-Selection.*
             MeloNX-Paste.*
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Save the build log
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: MeloNX-build-log
-          path: build.log
           if-no-files-found: ignore
           retention-days: 7
