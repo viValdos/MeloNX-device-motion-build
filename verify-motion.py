@@ -68,16 +68,20 @@ def static_checks(repo):
     subprocess.run(["git", "diff", "--check"], cwd=repo, check=True)
     changed = subprocess.check_output(["git", "diff", BASE, "--name-only"], cwd=repo, text=True).splitlines()
     plist = APP + "Info.plist"
-    loader = "src/Ryujinx.HLE/HOS/ModLoader.cs"
-    assert changed and all(p == loader or p.startswith(APP) and (p.endswith(".swift") or p.endswith(".xcstrings") or p == plist) for p in changed)
-    # Pin the complete native mod loader after applying the individual switch patch.
-    # No other native source file may change.
-    assert hashlib.sha256((repo / loader).read_bytes()).hexdigest() == "2750a4c160fdbe93492cfe6a172dcc8912b60c3cf578662128b4fd39000d51ef"
+    # Pin each native file changed by mod switches and patch parsing fixes.
+    native = {
+        "src/Ryujinx.HLE/HOS/ModLoader.cs": "f82ea8f41d8a23ee6b7dd1b7507f61c08279aa01ad94d0efb9f8320e7361a6de",
+        "src/Ryujinx.HLE/Loaders/Mods/IPSwitchPatcher.cs": "2b63b3c2f80ad084493530a21400c607dc782262153772db3defa87c5d65f24a",
+        "src/Ryujinx.HLE/Loaders/Mods/MemPatch.cs": "440be3b8716976d9a131603e0a087bbc9f5b7e23a6c0c822323c46195f3285c3",
+    }
+    assert changed and all(p in native or p.startswith(APP) and (p.endswith(".swift") or p.endswith(".xcstrings") or p == plist) for p in changed)
+    for path, digest in native.items():
+        assert hashlib.sha256((repo / path).read_bytes()).hexdigest() == digest, path
     expected = plistlib.loads(original(plist).encode())
     expected["LSApplicationQueriesSchemes"].append("shareddocuments")
     expected["NSMotionUsageDescription"] = "MeloNX uses your device’s motion for tilt and gyro controls while a game is running."
     assert plistlib.loads((repo / plist).read_bytes()) == expected
-    print("PASS: string catalog, whitespace, Swift/UI files, two expected plist changes and pinned ModLoader")
+    print("PASS: string catalog, whitespace, Swift/UI files, two expected plist changes and pinned native mod files")
 
 
 STUBS = r'''

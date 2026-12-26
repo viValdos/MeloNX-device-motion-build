@@ -20,6 +20,8 @@ Files copied manually under `MeloNX/mods/contents/<title ID>/` are rescanned on 
 
 The loader reads `games/<title ID>/mods.json`. This branch adds per-file patch switches and portable paths for app updates. Older builds can ignore the new switches. Old Swift-only `mods/metadata` files are left untouched. Recheck your selections after changing builds.
 
+The native patch reader accepts lowercase build IDs and zero offset shifts. It skips malformed hex rows and checks NSO offsets after accounting for the header. Tests load Swift-generated settings and verify the resulting bytes in a small synthetic buffer.
+
 ## Build and verification
 
 Run **Actions → Build MeloNX device motion → Run workflow** on this branch. Automated checks exercise the motion code with simulated sensors, the Swift folder store with temporary files, native loader discovery with Swift-generated settings, ZIP extraction, and update and DLC handling with synthetic inputs. The workflow builds the iOS Release target and verifies the app bundle before packaging. Artifacts expire after seven days.
