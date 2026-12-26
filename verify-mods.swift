@@ -70,6 +70,13 @@ func verifyLoosePatches() throws {
               "No second copy activated after a manual install")
     try library.setName("My widescreen mod", for: recovered.rows[0])
     try check(try library.list().rows.first?.name == "My widescreen mod", "Custom display name survives a scan")
+    let staging = ModFolderStaging()
+    let choices = try staging.copy(original, suggestedName: original.lastPathComponent, origin: "Files", store: library)
+    let again = library.installChoices(choices)
+    let retained = try library.list()
+    try check(!again.failed && again.messages.first?.contains("Already installed") == true && retained.rows.count == 1 &&
+              retained.rows[0].name == "My widescreen mod" && retained.rows[0].enabled == false,
+              "Checking an existing patch's original folder retains the disabled switch and custom name")
     try rejects("Blank display name rejected") { try library.setName("  ", for: first) }
     let neighbor = incoming.appendingPathComponent("Neighbor.ips")
     try fixture.write(to: neighbor)
@@ -143,6 +150,110 @@ func verifyLoosePatches() throws {
     try mkdir(otherTitle)
     try rejects("Wrapper belonging to a different title is rejected") {
         _ = try importItem(incoming.appendingPathComponent("Collection"))
+    }
+}
+
+func verifyChoices() throws {
+    let home = base.appendingPathComponent("Picker/Documents", isDirectory: true)
+    let library = ModFolderStore(documents: home, titleID: game)
+    try library.prepareImports()
+    try check(try library.localChoices().isEmpty, "A new Mod Imports inbox is empty")
+    let inbox = library.imports
+    try mkdir(inbox.appendingPathComponent("A Mod/romfs"))
+    try mkdir(inbox.appendingPathComponent("Another Mod/exefs"))
+    try mkdir(home.appendingPathComponent("In Documents/exefs"))
+    try mkdir(home.appendingPathComponent("Downloads/From downloads/romfs"))
+    try mkdir(home.appendingPathComponent("Removed Mods/Hidden/exefs"))
+    try mkdir(home.appendingPathComponent("mods/contents/\(game)/Existing/romfs"))
+    try mkdir(home.appendingPathComponent("games/exefs"))
+    try mkdir(home.appendingPathComponent("Unrelated/Subfolder/romfs"))
+    try mkdir(home.appendingPathComponent("Mod Imports/Not a mod"))
+    let local = try library.localChoices()
+    try check(Set(local.map(\.name)) == Set(["A Mod", "Another Mod", "In Documents", "From downloads"]),
+              "App-local rows exclude installed mods, games, unrelated paths and backups")
+    var picker = ModFolderStore.Selection()
+    picker.refresh(local)
+    try check(picker.checked.isEmpty && !picker.allSelected, "All folder circles initially unchecked")
+    let first = local.first { $0.name == "A Mod" }!
+    picker.toggle(first)
+    try check(picker.checked.map(\.name) == ["A Mod"] && picker.rows.count == 4,
+              "Tapping a row selects it without navigating")
+    picker.toggle(first)
+    try check(picker.checked.isEmpty, "A second tap clears the checkmark")
+    picker.toggleAll()
+    try check(picker.checked.count == 4 && picker.allSelected, "Select All checks every visible folder")
+    picker.toggleAll()
+    try check(picker.selected.isEmpty, "Clear All removes every checkmark")
+    picker.toggle(first)
+    picker.refresh(try library.localChoices())
+    try check(picker.checked.map(\.name) == ["A Mod"], "Selections survive returning from Files")
+    try fm.removeItem(at: first.url)
+    picker.refresh(try library.localChoices())
+    try check(picker.checked.isEmpty && picker.selected.isEmpty, "Vanished local folders lose stale selections")
+    let pack = incoming.appendingPathComponent("Pack/contents/\(game)")
+    try mkdir(pack.appendingPathComponent("One/exefs"))
+    try fixture.write(to: pack.appendingPathComponent("One/exefs/one.ips"))
+    try mkdir(pack.appendingPathComponent("Two/romfs"))
+    try fixture.write(to: pack.appendingPathComponent("Two/romfs/two.txt"))
+    try mkdir(pack.appendingPathComponent("__MACOSX"))
+    try mkdir(pack.appendingPathComponent("Extras"))
+    let tempURL: URL
+    do {
+        let session = ModFolderStaging()
+        tempURL = session.root
+        let offered = try session.copy(incoming.appendingPathComponent("Pack"), suggestedName: nil, origin: "Files", store: library)
+        try check(offered.map(\.name) == ["One", "Two"], "A shared title pack expands into separate named candidate folders")
+        try check(try library.list().rows.map(\.name) == ["Existing"], "Preview is outside the loader search path")
+    }
+    try check(!fm.fileExists(atPath: tempURL.path) && fm.fileExists(atPath: pack.path),
+              "Cancelling releases only the staged copies")
+    let stage = ModFolderStaging()
+    let shared = try stage.copy(pack, suggestedName: nil, origin: "Files", store: library)
+    picker.append(shared)
+    picker.append(shared)
+    picker.toggle(shared[1])
+    picker.refresh(try library.localChoices())
+    try check(picker.checked.map(\.name) == ["Two"] && picker.rows.count == 5,
+              "Repeated callbacks and local refresh leave each shared row once")
+    try fm.removeItem(at: pack)
+    let result = library.installChoices(picker.checked)
+    let rows = try library.list().rows
+    try check(!result.failed && rows.map(\.name) == ["Existing", "Two"] && rows[1].enabled == true,
+              "Add installs just the checked mod even after a provider reclaims the original")
+    try check(try Data(contentsOf: rows[1].url.appendingPathComponent("romfs/two.txt")) == fixture,
+              "Selected files survive the provider lifetime")
+    let partial = library.installChoices([shared[1], shared[0]])
+    try check(partial.failed && partial.messages.count == 2 && partial.messages[0].contains("already installed") &&
+              partial.messages[1].contains("Installed One") && (try library.list().rows.count) == 3,
+              "A collision reports an error without blocking a second valid selection")
+    let foreign = incoming.appendingPathComponent("0100abcd1234f000")
+    try mkdir(foreign.appendingPathComponent("exefs"))
+    try rejects("A foreign title ID cannot be imported as a named folder") {
+        _ = try stage.copy(foreign, suggestedName: "Mod", origin: "Files", store: library)
+    }
+    try rejects("A foreign title ID is rejected on the direct import route too") {
+        _ = try library.importItem(foreign) { _,_ in }
+    }
+    try rejects("An unreadable selection cannot install a partial directory") {
+        _ = try stage.copy(pack, suggestedName: "Gone", origin: "Files", store: library)
+    }
+    let temporary = incoming.appendingPathComponent("temporary-name")
+    try mkdir(temporary.appendingPathComponent("romfs"))
+    let original = try stage.copy(temporary, suggestedName: "Łąka 21'9", origin: "Paste", store: library)
+    try check(original.map(\.name) == ["Łąka 21'9"] && !library.installChoices(original).failed,
+              "A temporary item provider keeps a Unicode name and apostrophe")
+    let archive = incoming.appendingPathComponent("Theme.zip")
+    let expanded = try stage.unpack(archive, store: library) { _, directory in
+        try mkdir(directory.appendingPathComponent("Theme A/exefs"))
+        try mkdir(directory.appendingPathComponent("Theme B/romfs"))
+    }
+    try check(expanded.map(\.name) == ["Theme A", "Theme B"], "A ZIP can supply multiple independent folder choices")
+    let plain = try stage.unpack(archive, store: library) { _, directory in
+        try mkdir(directory.appendingPathComponent("romfs"))
+    }
+    try check(plain.map(\.name) == ["Theme"], "A bare ZIP payload takes its original filename")
+    try rejects("Only local file URLs may supply folders") {
+        _ = try stage.copy(URL(string: "https://example.invalid/mod")!, suggestedName: nil, origin: "Paste", store: library)
     }
 }
 
@@ -253,6 +364,7 @@ func verify() throws {
         print("SKIP  Two simultaneous ID spellings require a case-sensitive filesystem")
     }
     try verifyLoosePatches()
+    try verifyChoices()
     print("Completed \(count) checks.")
 }
 

@@ -33,12 +33,15 @@ def fixture(app):
     assert "loadBookmarks()" not in core and "updated[index] = fresh" in folders
     sheet = read("UI/Main/GamesList/AddonManager/ModsManagerSheet.swift")
     callbacks = between(sheet, "    private func choose(", "    private func paste(")
-    callbacks += sheet[sheet.index("    private nonisolated static func readSelection("):]
+    callbacks += between(sheet, "    private nonisolated static func readSelection(", "// MARK: - Folder selection")
+    chooser = sheet[sheet.index("    private func browse("):].replace("NSItemProvider", "TestProvider")
+    chooser = chooser.replace("private func receive(", "func receive(").replace("private func install()", "func install()")
     importer = between(importer, "class FileImporterManager:", "extension FileImporterManager {")
     for action in ("startAccessing", "stopAccessing"):
         token = action + "SecurityScopedResource()"
         replacement = action + "TestScope()"
-        assert token in importer and token in callbacks and token in grants and token in game_access
+        assert token in importer and token in callbacks and token in chooser and token in grants and token in game_access
+        chooser = chooser.replace(token, replacement)
         importer = importer.replace(token, replacement)
         callbacks = callbacks.replace(token, replacement)
         grants = grants.replace(token, replacement)
@@ -47,7 +50,7 @@ def fixture(app):
     state = between(core, "public enum StartedState", "public final class RyujinxController")
     wait = waiting[waiting.index("    private func waitForLaunch()"):]
     return (STUBS.replace("// GAME_ACCESS", game_access) + grants + state + WAITING + wait +
-            importer + declarations + MANAGER + callbacks + TESTS)
+            importer + declarations + MANAGER + callbacks + CHOOSER + chooser + TESTS)
 
 
 STUBS = r'''
@@ -78,7 +81,28 @@ enum EnableJIT {
 enum Animation { case spring(response: Double, dampingFraction: Double) }
 func withAnimation(_ animation: Animation, changes: () -> Void) { changes() }
 
-enum UTType { case item, folder, zip }
+enum UTType: String {
+    case item, folder, zip, fileURL
+    var identifier: String { rawValue }
+}
+struct TestProvider {
+    let url: URL?
+    let suggestedName: String?
+    enum Mode { case inPlace, copy, fileURL, fallback }
+    let mode: Mode
+    func hasItemConformingToTypeIdentifier(_ id: String) -> Bool {
+        mode == .fallback || (mode == .fileURL ? id == "fileURL" : id == "folder")
+    }
+    func loadInPlaceFileRepresentation(forTypeIdentifier: String, completion: (URL?, Bool, Error?) -> Void) {
+        completion(mode == .inPlace ? url : nil, true, nil)
+    }
+    func loadFileRepresentation(forTypeIdentifier: String, completion: (URL?, Error?) -> Void) {
+        completion(mode == .copy ? url : nil, nil)
+    }
+    func loadDataRepresentation(forTypeIdentifier: String, completion: (Data?, Error?) -> Void) {
+        completion(url?.dataRepresentation, nil)
+    }
+}
 protocol UIDocumentPickerDelegate: AnyObject {}
 protocol UIAdaptivePresentationControllerDelegate: AnyObject {}
 protocol ObservableObject {}
@@ -186,6 +210,29 @@ private final class Manager {
     func dismiss() { picker = nil; pickerClosed() }
 '''
 
+CHOOSER = '''
+private final class ChooserHarness {
+    let store: ModFolderStore
+    let area = ModFolderStaging()
+    var selection = ModFolderStore.Selection()
+    var waitingForPicker = false
+    var picker: ModPickerMode?
+    var status: String?
+    var notice: String?
+    var installing = false
+    var done = false
+    var failed = false
+    var busy: Bool { status != nil || picker != nil }
+    var reader: ModFolderReader { ModFolderReader(store: store, area: area) }
+    init(_ store: ModFolderStore) { self.store = store }
+    func begin(_ mode: ModPickerMode) -> ModDocumentPicker {
+        browse(mode)
+        return ModDocumentPicker(mode: picker!) { self.picked($0, mode: mode) }
+    }
+    func dismiss() { picker = nil; pickerClosed() }
+    func finish(_ messages: [String], _ failed: Bool) { done = true; self.failed = failed }
+'''
+
 TESTS = r'''
 @main struct Checks {
     static var count = 0
@@ -255,34 +302,60 @@ TESTS = r'''
         let library = ModFolderStore(documents: docs, titleID: "0100abcd1234e000")
         let sheet = Manager(library)
         let scope = ScopeCounter.shared
-        let selection = sheet.begin(.folder)
+        let chooser = ChooserHarness(library)
+        let selection = chooser.begin(.folders)
         let delegate = selection.makeCoordinator()
         let picker = selection.makeUIViewController(context: .init(coordinator: delegate))
-        check(picker.types == [.folder] && !picker.copied && !picker.allowsMultipleSelection,
-              "Folder picker always opens a directory in place on copy-mode installs")
+        check(picker.types == [.folder] && !picker.copied && picker.allowsMultipleSelection,
+              "Browse Files requests directories in place on copy-mode installs")
         delegate.documentPicker(picker, didPickDocumentsAt: [source])
         delegate.documentPickerWasCancelled(picker)
-        sheet.dismiss()
-        try await until { !sheet.busy }
-        check(sheet.rows.map(\.name) == [source.lastPathComponent] && !sheet.importFailed &&
-              sheet.resultText?.contains("Installed") == true, "Successful picker callback survives late cancel and dismissal")
+        chooser.dismiss()
+        try await until { !chooser.busy }
+        check(chooser.selection.rows.map(\.name) == [source.lastPathComponent] && chooser.notice == nil,
+              "Successful picker callback survives late cancel and dismissal")
         check(scope.active == 0 && scope.total == 1, "The folder scope is balanced after copying")
+        check(try library.list().rows.isEmpty && chooser.selection.checked.isEmpty, "A callback previews without installing")
+        chooser.install()
+        check(!chooser.installing, "Add is inactive for an empty selection")
+        chooser.selection.toggleAll()
+        chooser.install()
+        try await until { chooser.done }
+        check(try !chooser.failed && library.list().rows.map(\.name) == [source.lastPathComponent],
+              "Confirming a checked row creates the named mod")
         let installed = try library.directory().appendingPathComponent("Sample 21'9 Mod/exefs/1.0.1.pchtxt")
         check(try Data(contentsOf: installed) == data, "Coordinator copied the entire named folder")
-        let noURL = sheet.begin(.folders)
+        let next = ChooserHarness(library)
+        let noURL = next.begin(.folders)
         let multiple = noURL.makeCoordinator()
         let many = noURL.makeUIViewController(context: .init(coordinator: multiple))
         check(many.allowsMultipleSelection && many.types == [.folder], "Multi-folder picker keeps directory type")
         multiple.documentPicker(many, didPickDocumentsAt: [])
-        sheet.dismiss()
-        check(sheet.importFailed && sheet.resultText?.contains("empty selection") == true, "Empty selection reports a specific result")
-        let cancelledPicker = sheet.begin(.folder).makeCoordinator()
+        next.dismiss()
+        check(next.notice?.contains("empty selection") == true, "Empty selection reports a specific result")
+        let cancelledPicker = next.begin(.folders).makeCoordinator()
         cancelledPicker.documentPickerWasCancelled(picker)
-        sheet.dismiss()
-        check(sheet.importFailed && sheet.resultText?.contains("cancellation") == true, "System cancellation is visible")
-        _ = sheet.begin(.folder)
-        sheet.dismiss()
-        check(sheet.importFailed && sheet.resultText?.contains("without returning") == true, "Dismissal with no delegate is visible")
+        next.dismiss()
+        check(next.notice == nil && !next.busy && next.selection.rows.isEmpty, "Cancel returns to the chooser without writing")
+        _ = next.begin(.folders)
+        next.dismiss()
+        check(next.notice?.contains("returned no folders") == true, "Dismissal with no delegate is visible")
+        next.receive([TestProvider(url: source, suggestedName: "From Copy", mode: .copy),
+                      TestProvider(url: nil, suggestedName: nil, mode: .inPlace),
+                      TestProvider(url: source, suggestedName: "From Drop", mode: .inPlace),
+                      TestProvider(url: source, suggestedName: "From URL", mode: .fileURL),
+                      TestProvider(url: source, suggestedName: "From Fallback", mode: .fallback)])
+        try await until { !next.busy }
+        check(next.selection.rows.map(\.name) == ["From Copy", "From Drop", "From URL", "From Fallback"],
+              "Every valid provider is processed, including file URL fallback")
+        check(next.notice != nil && next.selection.selected.isEmpty && scope.active == 0,
+              "An empty provider reports an error without checking rows or leaking access")
+        let another = next.begin(.folders).makeCoordinator()
+        another.documentPicker(picker, didPickDocumentsAt: [source, base.appendingPathComponent("Missing")])
+        next.dismiss()
+        try await until { !next.busy }
+        check(next.selection.rows.count == 5 && next.notice?.contains("Missing") == true && scope.active == 0,
+              "Multiple folder URLs preserve successful rows and release all access after errors")
         let fileInput = sheet.begin(.patches)
         let fileDelegate = fileInput.makeCoordinator()
         let files = fileInput.makeUIViewController(context: .init(coordinator: fileDelegate))

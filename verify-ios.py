@@ -2,13 +2,14 @@
 """Exercise the actual mod sheet on an available iPhone Simulator.
 
 The host contains only the SwiftUI sheet, its real filesystem store and synthetic
-fixtures. The emulator and device signing are not part of this test. The sheet's
-only test-specific edit sets the initial directory for the system picker.
+fixtures. The emulator, external providers and device signing are not part of
+this test. The app sheet and store are compiled unchanged.
 """
 import json
+import os
 from pathlib import Path
 import plistlib
-import re
+import signal
 import shutil
 import subprocess
 import sys
@@ -18,9 +19,11 @@ import tempfile
 HOST = r'''
 import SwiftUI
 import Foundation
+import UIKit
+import UniformTypeIdentifiers
 
 struct GameInfo {
-    let titleId = "0100abcd1234e000"
+    let titleId = ProcessInfo.processInfo.arguments.contains("--paste") ? "0100abcd1234f000" : "0100abcd1234e000"
     let titleName = "Sample"
 }
 struct AppEnvironment {
@@ -37,11 +40,14 @@ extension URL {
     func openInFiles(completion: (@MainActor @Sendable (Bool) -> Void)? = nil) { completion?(false) }
 }
 @main struct ManagerDemo: App {
-    static var incoming: URL { URL.documentsDirectory.appendingPathComponent("Sample Folder", isDirectory: true) }
+    static var incoming: URL { URL.documentsDirectory.appendingPathComponent("Mod Imports/Sample Folder", isDirectory: true) }
+    static var shared: URL { FileManager.default.temporaryDirectory.appendingPathComponent("Copied Folder", isDirectory: true) }
     init() {
         let docs = URL.documentsDirectory
         let title = docs.appendingPathComponent("mods/contents/" + GameInfo().titleId)
-        for (folder, name) in [(title, "1.0.1.pchtxt"), (Self.incoming, "fixture.pchtxt")] {
+        let another = Self.incoming.deletingLastPathComponent().appendingPathComponent("Another Folder", isDirectory: true)
+        for (folder, name) in [(title, "1.0.1.pchtxt"), (Self.incoming, "fixture.pchtxt"),
+                               (another, "two.ips"), (Self.shared, "shared.pchtxt")] {
             let payload = folder.appendingPathComponent("exefs", isDirectory: true)
             try! FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
             let file = payload.appendingPathComponent(name)
@@ -51,7 +57,20 @@ extension URL {
         }
     }
     var body: some Scene {
-        WindowGroup { ModsManagerSheet(game: GameInfo()) }
+        WindowGroup {
+            ModsManagerSheet(game: GameInfo()).onAppear {
+                if ProcessInfo.processInfo.arguments.contains("--paste") {
+                    let url = Self.shared
+                    let item = NSItemProvider()
+                    item.suggestedName = url.lastPathComponent
+                    item.registerFileRepresentation(forTypeIdentifier: UTType.folder.identifier, fileOptions: [], visibility: .all) { reply in
+                        reply(url, false, nil)
+                        return nil
+                    }
+                    UIPasteboard.general.setItemProviders([item], localOnly: true, expirationDate: Date().addingTimeInterval(180))
+                }
+            }
+        }
     }
 }
 '''
@@ -60,6 +79,14 @@ TESTS = r'''
 import XCTest
 
 final class ManagerTests: XCTestCase {
+    @MainActor
+    private func capture(_ name: String) {
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     @MainActor
     private func waitForValue(_ item: XCUIElement, _ value: String) -> Bool {
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: item)
@@ -107,33 +134,54 @@ final class ManagerTests: XCTestCase {
         let add = app.buttons["Add Mod Folder"].firstMatch
         XCTAssertTrue(add.waitForExistence(timeout: 15))
         add.tap()
-        let open = app.buttons["Open"].firstMatch
-        if !open.waitForExistence(timeout: 6) {
-            let choices = app.buttons.allElementsBoundByIndex.filter { $0.isHittable }.map(\.label)
-            print("Visible simulator buttons", choices.prefix(16))
-        }
-        let folder = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Sample Folder'")).firstMatch
-        let payload = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'exefs'")).firstMatch
-        if !payload.exists && folder.exists && folder.isHittable { folder.tap() }
-        guard payload.waitForExistence(timeout: 6) else {
-            print("Picker view", String(app.debugDescription.prefix(5500)))
-            throw XCTSkip("The simulator Files provider did not open the fixture directory.")
-        }
-        if open.isHittable {
-            open.tap()
-        } else if let other = ["Choose", "Done"].map({ app.buttons[$0].firstMatch }).first(where: { $0.exists && $0.isHittable }) {
-            other.tap()
-        } else {
-            throw XCTSkip("This Files provider has no accessible folder confirmation button.")
-        }
+        let folder = app.buttons["mod-pick-Sample Folder"].firstMatch
+        let other = app.buttons["mod-pick-Another Folder"].firstMatch
+        let confirm = app.buttons["mod-add-selected"].firstMatch
+        let all = app.buttons["mod-select-all"].firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 8), String(app.debugDescription.prefix(5200)))
+        XCTAssertTrue(other.exists && !confirm.isEnabled)
+        XCTAssertEqual(folder.value as? String, "Not selected")
+        folder.tap()
+        XCTAssertTrue(waitForValue(folder, "Selected"))
+        app.buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(add.waitForExistence(timeout: 6))
         let imported = app.switches["mod-switch-Sample Folder"].firstMatch
-        if !imported.waitForExistence(timeout: 15) {
-            print("Manager after confirming folder", String(app.debugDescription.prefix(6500)))
-            XCTFail("No named switch after confirming the folder")
-            return
-        }
+        XCTAssertFalse(imported.exists)
+        add.tap()
+        XCTAssertTrue(folder.waitForExistence(timeout: 8))
+        XCTAssertFalse(confirm.isEnabled)
+        all.tap()
+        XCTAssertTrue(waitForValue(folder, "Selected") && waitForValue(other, "Selected"))
+        other.tap()
+        XCTAssertTrue(waitForValue(other, "Not selected") && confirm.isEnabled)
+        capture("MeloNX-Selection")
+        confirm.tap()
+        XCTAssertTrue(imported.waitForExistence(timeout: 12), String(app.debugDescription.prefix(5200)))
         XCTAssertEqual(imported.value as? String, "1")
-        print("PASS  The system directory picker returns a folder and creates its named switch")
+        XCTAssertFalse(app.switches["mod-switch-Another Folder"].firstMatch.exists)
+        print("PASS  Select, cancel, select all, uncheck and add just one named folder")
+    }
+
+    @MainActor
+    func testPasteFolder() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--paste"]
+        app.launch()
+        let paste = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'mod-paste' OR label == 'Paste'")).firstMatch
+        XCTAssertTrue(paste.waitForExistence(timeout: 15), String(app.debugDescription.prefix(5000)))
+        XCTAssertTrue(paste.isEnabled)
+        paste.tap()
+        let row = app.buttons["mod-pick-Copied Folder"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15), String(app.debugDescription.prefix(5400)))
+        row.tap()
+        XCTAssertTrue(waitForValue(row, "Selected"))
+        capture("MeloNX-Paste")
+        app.buttons["mod-add-selected"].firstMatch.tap()
+        let installed = app.switches["mod-switch-Copied Folder"].firstMatch
+        XCTAssertTrue(installed.waitForExistence(timeout: 10), String(app.debugDescription.prefix(5400)))
+        XCTAssertEqual(installed.value as? String, "1")
+        print("PASS  A real local iOS pasteboard folder becomes a selectable row and a named switch")
     }
 }
 '''
@@ -143,11 +191,7 @@ def project(root, app):
     """Write a disposable two-target project with no packages or signing team."""
     folder = app / "UI/Main/GamesList/AddonManager"
     shutil.copyfile(folder / "ModFolderStore.swift", root / "ModFolderStore.swift")
-    sheet = (folder / "ModsManagerSheet.swift").read_text(encoding="utf-8")
-    marker = "        picker.delegate = context.coordinator"
-    assert sheet.count(marker) == 1
-    sheet = sheet.replace(marker, "        picker.directoryURL = ManagerDemo.incoming\n" + marker)
-    (root / "ModsManagerSheet.swift").write_text(sheet, encoding="utf-8")
+    shutil.copyfile(folder / "ModsManagerSheet.swift", root / "ModsManagerSheet.swift")
     (root / "ManagerDemo.swift").write_text(HOST, encoding="utf-8")
     (root / "ManagerTests.swift").write_text(TESTS, encoding="utf-8")
     objects = {}
@@ -235,24 +279,87 @@ def project(root, app):
     return proj
 
 
-def run():
-    data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
-    iphones = [(tuple(map(int, re.findall(r"\d+", runtime.split("iOS-")[-1]))), phone["name"], phone["udid"])
-               for runtime, devices in data["devices"].items() if "iOS-" in runtime
-               for phone in devices if phone["name"].startswith("iPhone") and phone["isAvailable"]]
-    if not iphones:
-        print("SKIP  No iPhone Simulator installed on this runner.")
+def candidates(devices, runtimes, sdk):
+    models = ["iPhone 16 Pro", "iPhone 17 Pro", "iPhone 16", "iPhone 17", "iPhone 15 Pro", "iPhone 15"]
+    options = []
+    for runtime in runtimes:
+        key = runtime["identifier"]
+        if "iOS-" not in key or not runtime.get("isAvailable"):
+            continue
+        version = tuple(map(int, runtime["version"].split(".")[:2]))
+        if not (17, 0) <= version <= sdk:
+            continue
+        for phone in devices.get(key, []):
+            name = phone["name"]
+            if phone["isAvailable"] and name in models:
+                # Prefer a released iOS 26 runtime and a conventional phone. A
+                # later beta can be listed but incompatible with this Xcode.
+                rank = (version[0] == 26, version, -models.index(name))
+                options.append((rank, key, name, phone["udid"]))
+    used = set()
+    for _, key, name, udid in sorted(options, reverse=True):
+        if key not in used:
+            yield key, name, udid
+            used.add(key)
+
+
+def boot():
+    def listing(kind):
+        return json.loads(subprocess.check_output(["xcrun", "simctl", "list", kind, "-j"], timeout=45))[kind]
+
+    sdk = subprocess.check_output(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], text=True).strip()
+    choices = list(candidates(listing("devices"), listing("runtimes"), tuple(map(int, sdk.split(".")[:2]))))
+    print("Simulator SDK", sdk, "Candidates", [(k, n) for k, n, _ in choices], flush=True)
+    for key, name, udid in choices[:2]:
+        print("Starting", name, key, flush=True)
+        try:
+            subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"], check=True, timeout=150)
+            return udid
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            print("Simulator boot failed", error)
+            subprocess.run(["xcrun", "simctl", "shutdown", udid], timeout=30)
+    sys.exit("No compatible iPhone Simulator finished booting. UI tests did not run.")
+
+
+def screenshots(result):
+    if not result.exists():
         return
-    version, device, udid = max(iphones)
-    print("Using", device, "iOS", version, flush=True)
+    directory = result.parent / "attachments"
+    try:
+        subprocess.run(["xcrun", "xcresulttool", "export", "attachments", "--path", str(result),
+                        "--output-path", str(directory)], check=True, timeout=40)
+        for case in json.loads((directory / "manifest.json").read_text()):
+            for item in case["attachments"]:
+                name = item.get("suggestedHumanReadableName", "")
+                file = directory / item["exportedFileName"]
+                for label in ("MeloNX-Selection", "MeloNX-Paste"):
+                    if label in name and file.suffix.lower() in (".png", ".jpeg", ".jpg", ".heic"):
+                        shutil.copyfile(file, Path.cwd() / (label + file.suffix))
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        print("Could not export simulator screenshots", error)
+
+
+def run():
+    udid = boot()
     with tempfile.TemporaryDirectory(prefix="manager-ui-") as directory:
         root = Path(directory)
+        bundle = root / "Tests.xcresult"
         proj = project(root, Path(sys.argv[1]).resolve() / "src/MeloNX/MeloNX")
         command = ["xcodebuild", "test", "-project", str(proj), "-scheme", "ManagerDemo",
                    "-destination", "platform=iOS Simulator,id=" + udid, "-derivedDataPath", str(root / "Build"),
-                   "-parallel-testing-enabled", "NO", "-maximum-test-execution-time-allowance", "90",
-                   "-test-timeouts-enabled", "YES"]
-        subprocess.run(command, cwd=root, check=True, timeout=360)
+                   "-parallel-testing-enabled", "NO", "-maximum-test-execution-time-allowance", "120",
+                   "-test-timeouts-enabled", "YES", "-resultBundlePath", str(bundle)]
+        process = subprocess.Popen(command, cwd=root, start_new_session=True)
+        try:
+            status = process.wait(timeout=420)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=15)
+            raise
+        finally:
+            screenshots(bundle)
+        if status:
+            sys.exit(status)
 
 
 if __name__ == "__main__":
