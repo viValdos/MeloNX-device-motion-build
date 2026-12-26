@@ -21,10 +21,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git init source
-          git -C source remote add origin https://starforgejo.dev/projects/MeloNX
-          git -C source fetch --depth 1 origin 13700519f3abc4e6d7ed8a065b118b2cc59bcd67
-          git -C source checkout --detach FETCH_HEAD
+          revision=13700519f3abc4e6d7ed8a065b118b2cc59bcd67
+          tree=82a29e6f593f6244869481e9a489b8d5154175fe
+          git init -q source
+          git -C source remote add origin https://starforgejo.dev/projects/MeloNX.git
+          # Some hosted runners get HTTP 403 from the upstream forge. Only accept
+          # the same commit and source tree as the official annotated 2.7 tag.
+          if ! git -C source fetch --no-tags --depth 1 origin "$revision"; then
+            echo "Upstream unavailable. Fetching the pinned commit from a GitHub mirror."
+            git -C source fetch --no-tags --depth 1 https://github.com/flyingsquirrel0419/MeloNX-iOS.git "$revision"
+          fi
+          test "$(git -C source rev-parse FETCH_HEAD)" = "$revision"
+          test "$(git -C source rev-parse 'FETCH_HEAD^{tree}')" = "$tree"
+          git -C source checkout --detach "$revision"
           git -C source apply --check "$GITHUB_WORKSPACE/melonx-device-motion.patch"
           git -C source apply "$GITHUB_WORKSPACE/melonx-device-motion.patch"
           for patch in melonx-mod-manager.patch melonx-controller-fixes.patch; do
