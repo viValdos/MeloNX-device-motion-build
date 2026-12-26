@@ -489,10 +489,10 @@ index 0000000000000000000000000000000000000000..39e85974f13a270b2052219f803590b9
 +    }
 +}
 diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
-index 29aa2b3553dc23c14f5334bdef7db53259050536..c2cc55dade48a4bb6d55bec7f8bfed4d64882e3b 100644
+index 29aa2b3553dc23c14f5334bdef7db53259050536..b6665d06e50856b5f8575322e61af28950adbe69 100644
 --- a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
 +++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
-@@ -7,305 +7,367 @@
+@@ -7,305 +7,369 @@
  
  import SwiftUI
  import UniformTypeIdentifiers
@@ -793,6 +793,7 @@ index 29aa2b3553dc23c14f5334bdef7db53259050536..c2cc55dade48a4bb6d55bec7f8bfed4d
 +                }
 +                .buttonStyle(.borderless)
 +                .accessibilityLabel("Name \(row.name)")
++                .accessibilityIdentifier("mod-name-" + row.url.lastPathComponent)
 +                Toggle(isOn: Binding(get: { enabled }, set: { value in
 +                    do {
 +                        try store.setEnabled(value, for: row)
@@ -818,6 +819,7 @@ index 29aa2b3553dc23c14f5334bdef7db53259050536..c2cc55dade48a4bb6d55bec7f8bfed4d
 +                    }
                  }
 -                .contentShape(Rectangle())
++                .accessibilityIdentifier("mod-switch-" + row.url.lastPathComponent)
              }
 -            .buttonStyle(.plain)
 -            

@@ -1,0 +1,945 @@
+diff --git a/src/MeloNX/MeloNX/Common/Alert.swift b/src/MeloNX/MeloNX/Common/Alert.swift
+index 4c5e335949f06cde6fe708d3cc168bc1002b73db..7e30adc375beabc7032ddd58dea34fd05d77b1d1 100644
+--- a/src/MeloNX/MeloNX/Common/Alert.swift
++++ b/src/MeloNX/MeloNX/Common/Alert.swift
+@@ -10,20 +10,25 @@ import UIKit
+ import SwiftUI
+ 
+ class AppAlerts {
+-    static func topViewController() -> UIViewController? {
+-        let rootViewController = UIApplication.shared.connectedScenes
+-            .compactMap { $0 as? UIWindowScene }
+-            .flatMap(\.windows)
+-            .first { $0.isKeyWindow }?
+-            .rootViewController ?? UIApplication.shared.windows.first?.rootViewController
+-        
+-        guard let rootViewController else {
+-            return nil
++    static func activeWindow() -> UIWindow? {
++        // Do not present an import or a prompt on the AirPlay display.
++        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
++            .filter { $0.session.role == .windowApplication }
++        for state in [UIScene.ActivationState.foregroundActive, .foregroundInactive] {
++            let windows = scenes.filter { $0.activationState == state }.flatMap(\.windows)
++            if let key = windows.first(where: { $0.isKeyWindow && !$0.isHidden }) { return key }
++            if let visible = windows.first(where: { !$0.isHidden && $0.windowLevel == .normal && $0.rootViewController != nil }) {
++                return visible
++            }
+         }
+-        
+-        return topMost(of: rootViewController)
++        return nil
+     }
+-    
++
++    static func topViewController() -> UIViewController? {
++        guard let root = activeWindow()?.rootViewController else { return nil }
++        return topMost(of: root)
++    }
++
+     private static func topMost(of viewController: UIViewController) -> UIViewController {
+         if let presented = viewController.presentedViewController {
+             return topMost(of: presented)
+diff --git a/src/MeloNX/MeloNX/Common/AlertHandlers.swift b/src/MeloNX/MeloNX/Common/AlertHandlers.swift
+index e022640853475f822df3be867588a9ad954a44a2..d1a7563b15debb7870a9ff45ac457cbb6fce2bec 100644
+--- a/src/MeloNX/MeloNX/Common/AlertHandlers.swift
++++ b/src/MeloNX/MeloNX/Common/AlertHandlers.swift
+@@ -48,9 +48,11 @@ enum AlertHandlers {
+             field.autocorrectionType = .no
+         }
+         
+-        print(request.callbackId)
+-        
+         let resultName = "show_text_input_result_\(request.callbackId)"
++        guard let presenter = AppAlerts.topViewController() else {
++            invokeEmptyCallback(name: resultName)
++            return
++        }
+         
+         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+             let text = alert.textFields?.first?.text ?? ""
+@@ -61,7 +63,7 @@ enum AlertHandlers {
+             invokeEmptyCallback(name: resultName)
+         })
+         
+-        topViewController()?.present(alert, animated: true)
++        presenter.present(alert, animated: true)
+     }
+     
+     private static func registerAlert() {
+@@ -92,7 +94,7 @@ enum AlertHandlers {
+             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+         }
+         
+-        topViewController()?.present(alert, animated: true)
++        AppAlerts.topViewController()?.present(alert, animated: true)
+     }
+     
+     private static func invokeStringCallback(name: String, value: String) {
+@@ -117,24 +119,4 @@ enum AlertHandlers {
+             _ = InvokeCallback(nameCStr, nil, 0)
+         }
+     }
+-    
+-    
+-    public static func topWindow() -> UIWindow {
+-        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }),
+-            let root = scene.windows.first(where: { $0.isKeyWindow })
+-        else { return UIApplication.shared.keyWindow! }
+-        return root
+-    }
+-    
+-    
+-    private static func topViewController() -> UIViewController? {
+-        guard let root = topWindow().rootViewController
+-        else { return nil }
+-        
+-        var top = root
+-        while let presented = top.presentedViewController {
+-            top = presented
+-        }
+-        return top
+-    }
+ }
+diff --git a/src/MeloNX/MeloNX/Common/FileImporter.swift b/src/MeloNX/MeloNX/Common/FileImporter.swift
+index 3b6a3facdf55cc6219cdab17ffe2569aa443e3cd..6b0516bbf4ce525f901e4b0010507447b960dccb 100644
+--- a/src/MeloNX/MeloNX/Common/FileImporter.swift
++++ b/src/MeloNX/MeloNX/Common/FileImporter.swift
+@@ -30,130 +30,90 @@ struct UTTypeWrapper: Codable {
+     }
+ }
+ 
+-class FileImporterManager: NSObject, ObservableObject, UIDocumentPickerDelegate {
++class FileImporterManager: NSObject, ObservableObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+     static let shared = FileImporterManager()
+-    
+     private var currentCompletion: ((Result<[URL], Error>) -> Void)?
+     private var currentDocumentPicker: UIDocumentPickerViewController?
+-    private var securityScopedURLs: [URL] = []
+-    
++
+     private override init() {
+         super.init()
+     }
+-    
++
++    private func failure(_ code: Int, _ message: String) -> NSError {
++        NSError(domain: "FileImporterManager", code: code, userInfo: [NSLocalizedDescriptionKey: message])
++    }
++
+     func importFiles(
+         types: [UTType],
+         allowMultiple: Bool = false,
+         securityScoped: Bool = true,
+         completion: @escaping (Result<[URL], Error>) -> Void
+     ) {
+-        self.currentCompletion = { result in
+-            Task { @MainActor in
+-                completion(result)
+-                if securityScoped {
+-                    self.stopAccessingSecurityScopedResources()
+-                }
+-            }
+-        }
+-        
+-        var types = types
+-        let needsAsCopy = AppEnvironment.shared.needsAsCopy
+-        
+-        if needsAsCopy {
+-            switch types {
+-            case [.folder]:
+-                types = [.item]
+-            case let t where t.contains(.folder):
+-                types.removeAll(where: { $0 == .folder })
+-            default:
+-                break
+-            }
+-        }
+-        
+-        let documentPicker: UIDocumentPickerViewController = .init(forOpeningContentTypes: types, asCopy: needsAsCopy)
+-        documentPicker.delegate = self
+-        documentPicker.allowsMultipleSelection = allowMultiple
+-        documentPicker.modalPresentationStyle = .formSheet
+-        
+-        self.currentDocumentPicker = documentPicker
+-        
+-        guard let topViewController = getTopViewController() else {
+-            print("Failed to get top view conntroller")
+-            let error = NSError(
+-                domain: "FileImporterManager",
+-                code: 1,
+-                userInfo: [NSLocalizedDescriptionKey: "Unable to find presenting view controller."]
+-            )
+-            currentCompletion?(.failure(error))
++        guard currentDocumentPicker == nil else {
++            completion(.failure(failure(4, "A document picker is already open.")))
+             return
+         }
+-        
+-        DispatchQueue.main.async {
+-            topViewController.present(documentPicker, animated: true)
+-        }
+-    }
+-    
+-    private func getTopViewController() -> UIViewController? {
+-        guard let rootViewController = UIApplication.shared.keyWindow?.rootViewController else {
+-            return nil
+-        }
+-        return topMost(of: rootViewController)
+-    }
+-    
+-    private func topMost(of viewController: UIViewController) -> UIViewController {
+-        if let presented = viewController.presentedViewController {
+-            return topMost(of: presented)
+-        }
+-        
+-        if let nav = viewController as? UINavigationController,
+-           let visible = nav.visibleViewController {
+-            return topMost(of: visible)
++        guard let presenter = AppAlerts.topViewController(), presenter.viewIfLoaded?.window != nil else {
++            completion(.failure(failure(1, "Unable to find a window to present the document picker.")))
++            return
+         }
+-        
+-        if let tab = viewController as? UITabBarController,
+-           let selected = tab.selectedViewController {
+-            return topMost(of: selected)
++
++        // A directory bookmark needs a folder opened in place. Copy-only
++        // installations can still choose supported files in mixed requests.
++        let copy = AppEnvironment.shared.needsAsCopy && types != [.folder]
++        let allowed = copy ? types.filter { $0 != .folder } : types
++        guard !allowed.isEmpty else {
++            completion(.failure(failure(3, "No supported document types.")))
++            return
+         }
+-        
+-        return viewController
+-    }
+-    
+-    private func stopAccessingSecurityScopedResources() {
+-        for url in securityScopedURLs {
+-            url.stopAccessingSecurityScopedResource()
++
++        let picker = UIDocumentPickerViewController(forOpeningContentTypes: allowed, asCopy: copy)
++        picker.delegate = self
++        picker.allowsMultipleSelection = allowMultiple
++        picker.modalPresentationStyle = .formSheet
++        currentDocumentPicker = picker
++        currentCompletion = { result in
++            // Consumers such as the asynchronous firmware installer open and
++            // close their own scopes. Never keep a scope for the next picker.
++            let scoped: [URL]
++            if securityScoped, case .success(let urls) = result {
++                scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
++            } else {
++                scoped = []
++            }
++            Task { @MainActor in
++                defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
++                completion(result)
++            }
+         }
+-        securityScopedURLs.removeAll()
++        presenter.present(picker, animated: true)
++        picker.presentationController?.delegate = self
+     }
+-    
+-    private func cleanup() {
++
++    private func finish(_ picker: UIDocumentPickerViewController, _ result: Result<[URL], Error>) {
++        guard currentDocumentPicker === picker else { return }
++        let completion = currentCompletion
+         currentCompletion = nil
+         currentDocumentPicker = nil
++        completion?(result)
+     }
+-    
++
+     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+-        var accessibleURLs: [URL] = []
+-        
+-        for url in urls {
+-            if url.startAccessingSecurityScopedResource() {
+-                securityScopedURLs.append(url)
+-                accessibleURLs.append(url)
+-            } else {
+-                accessibleURLs.append(url)
+-            }
++        guard !urls.isEmpty else {
++            finish(controller, .failure(failure(3, "No file selected.")))
++            return
+         }
+-        
+-        currentCompletion?(.success(accessibleURLs))
+-        cleanup()
++        finish(controller, .success(urls))
+     }
+-    
++
+     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+-        let error = NSError(
+-            domain: "FileImporterManager",
+-            code: 2,
+-            userInfo: [NSLocalizedDescriptionKey: "User cancelled the document picker."]
+-        )
+-        currentCompletion?(.failure(error))
+-        cleanup()
++        finish(controller, .failure(failure(2, "User cancelled the document picker.")))
++    }
++
++    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
++        if let picker = presentationController.presentedViewController as? UIDocumentPickerViewController {
++            documentPickerWasCancelled(picker)
++        }
+     }
+ }
+ 
+diff --git a/src/MeloNX/MeloNX/Common/OrientationManager.swift b/src/MeloNX/MeloNX/Common/OrientationManager.swift
+index 49e865aea8feea3f967b9371c7681a7d696238f3..4c0baa4ced43ee65756f1066c9532026b753ec96 100644
+--- a/src/MeloNX/MeloNX/Common/OrientationManager.swift
++++ b/src/MeloNX/MeloNX/Common/OrientationManager.swift
+@@ -10,7 +10,7 @@ import UIKit
+ 
+ class OrientationManager {
+     static func lockOrientation(_ orientation: UIInterfaceOrientationMask, rotateTo rotateOrientation: UIInterfaceOrientation) {
+-        AlertHandlers.topWindow().overrideUserInterfaceStyle = .unspecified
++        AppAlerts.activeWindow()?.overrideUserInterfaceStyle = .unspecified
+         
+         AppDelegate.orientationLock = orientation
+         
+@@ -19,7 +19,7 @@ class OrientationManager {
+     }
+     
+     static func lockOrientation(_ orientation: UIInterfaceOrientationMask, rotateTo rotateOrientation: UIDeviceOrientation) {
+-        AlertHandlers.topWindow().overrideUserInterfaceStyle = .unspecified
++        AppAlerts.activeWindow()?.overrideUserInterfaceStyle = .unspecified
+         
+         AppDelegate.orientationLock = orientation
+         
+@@ -28,7 +28,7 @@ class OrientationManager {
+     }
+     
+     static func lockCurrentOrientation(_ orientation: UIDeviceOrientation) {
+-        AlertHandlers.topWindow().overrideUserInterfaceStyle = .unspecified
++        AppAlerts.activeWindow()?.overrideUserInterfaceStyle = .unspecified
+         
+         AppDelegate.orientationLock = interfaceOrientationMask(from: orientation)
+         
+diff --git a/src/MeloNX/MeloNX/Common/ROMFolders/RomFolderManager.swift b/src/MeloNX/MeloNX/Common/ROMFolders/RomFolderManager.swift
+index 538ee4218826da8f7b101c6d2084e0f46d4e4933..c4921bb189cf329f5c617c690c49a426c6da8a70 100644
+--- a/src/MeloNX/MeloNX/Common/ROMFolders/RomFolderManager.swift
++++ b/src/MeloNX/MeloNX/Common/ROMFolders/RomFolderManager.swift
+@@ -12,93 +12,97 @@ import Combine
+ 
+ let withSecurityScope = URL.BookmarkResolutionOptions(rawValue: 1 << 10)
+ 
++// Track one access grant per external directory while it is in the library.
++// Game selection and sorting continue to use files after the scan returns.
++struct LibraryDirectoryAccess {
++    private var held: [String: URL] = [:]
++
++    mutating func update(_ folders: [URL]) -> [URL] {
++        var retained: Set<String> = []
++        var result: [URL] = []
++        for url in folders {
++            let path = url.standardizedFileURL.path
++            guard retained.insert(path).inserted else { continue }
++            if let current = held[path] {
++                result.append(current)
++            } else if url.startAccessingSecurityScopedResource() {
++                held[path] = url
++                result.append(url)
++            } else if FileManager.default.isReadableFile(atPath: path) {
++                // App-local folders can already be readable without a grant.
++                result.append(url)
++            }
++        }
++        for path in Set(held.keys).subtracting(retained) {
++            held.removeValue(forKey: path)?.stopAccessingSecurityScopedResource()
++        }
++        return result
++    }
++}
++
+ class ROMFolderManager: ObservableObject {
+-    
++    static let shared = ROMFolderManager()
+     private let bookmarksKey = "ROMFolderManagerBookmarks"
++    private var access = LibraryDirectoryAccess()
+     @Published var bookmarks: [Data] = [] {
+-        didSet {
+-            saveBookmarks()
+-        }
++        didSet { UserDefaults.standard.set(bookmarks, forKey: bookmarksKey) }
+     }
+-    
++
+     private init() {
+-        loadBookmarks()
++        let defaults = UserDefaults.standard
++        let saved = defaults.array(forKey: bookmarksKey) as? [Data]
++        let previous = defaults.dictionary(forKey: bookmarksKey) as? [String: Data]
++        let entries = saved ?? previous.map { Array($0.values) } ?? []
++        var seen = Set<Data>()
++        bookmarks = entries.filter { seen.insert($0).inserted }
++        if previous != nil || bookmarks.count != entries.count {
++            defaults.set(bookmarks, forKey: bookmarksKey)
++        }
++    }
++
++    private func bookmark(_ url: URL) throws -> Data {
++        try url.bookmarkData(options: URL.BookmarkCreationOptions(rawValue: 1 << 11),
++                             includingResourceValuesForKeys: nil, relativeTo: nil)
+     }
+-    
+-    static var shared = ROMFolderManager()
+-    
++
+     func addFolder(url: URL) -> Bool {
+-        let options = URL.BookmarkCreationOptions(rawValue: 1 << 11)
++        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
++        let path = url.standardizedFileURL.path
++        if bookmarks.contains(where: { getUrl(from: $0)?.standardizedFileURL.path == path }) { return true }
+         do {
+-            let bookmark = try url.bookmarkData(options: options,
+-                                                includingResourceValuesForKeys: nil,
+-                                                relativeTo: nil)
+-            bookmarks.append(bookmark)
+-            saveBookmarks()
++            bookmarks.append(try bookmark(url))
+             return true
+         } catch {
+             print("Failed to create bookmark: \(error)")
+             return false
+         }
+     }
+-    
++
++    // Reading a label in a SwiftUI body must not change a published property.
+     func getUrl(from bookmark: Data) -> URL? {
+-        var isStale = false
+-        
+-        
+-        do {
+-            let url = try URL(
+-                resolvingBookmarkData: bookmark,
+-                options: withSecurityScope,
+-                relativeTo: nil,
+-                bookmarkDataIsStale: &isStale
+-            )
+-            
+-            if isStale {
+-                print("stale")
+-                
+-                _ = url.startAccessingSecurityScopedResource()
+-                defer { url.stopAccessingSecurityScopedResource() }
+-                let options = URL.BookmarkCreationOptions(rawValue: 1 << 11)
+-                let newBookmark = try url.bookmarkData(
+-                    options: options,
+-                    includingResourceValuesForKeys: nil,
+-                    relativeTo: nil
+-                )
+-                
+-                if let index = bookmarks.firstIndex(where: { $0 == bookmark }) {
+-                    bookmarks[index] = newBookmark
+-                } else {
+-                    bookmarks.append(newBookmark)
+-                }
+-                
+-                print("Bookmark refreshed and saved.")
+-            }
+-            
+-            return url
+-            
+-        } catch {
+-            print("Error resolving bookmark:", error)
+-            return nil
+-        }
++        var stale = false
++        return try? URL(resolvingBookmarkData: bookmark, options: withSecurityScope,
++                        relativeTo: nil, bookmarkDataIsStale: &stale)
+     }
+ 
+-    
+-    
+-    func stopAccessingFolder(url: URL) {
+-        url.stopAccessingSecurityScopedResource()
+-    }
+-    
+-    private func saveBookmarks() {
+-        UserDefaults.standard.set(bookmarks, forKey: bookmarksKey)
+-    }
+-    
+-    func loadBookmarks() {
+-        if let saved = UserDefaults.standard.array(forKey: bookmarksKey) as? [Data] {
+-            bookmarks = saved
+-        } else if let saved = UserDefaults.standard.dictionary(forKey: bookmarksKey) as? [String: Data] {
+-            bookmarks = Array(saved.values)
+-            saveBookmarks()
++    func libraryFolders() -> [URL] {
++        var updated = bookmarks
++        var resolved: [URL] = []
++        for (index, data) in bookmarks.enumerated() {
++            var stale = false
++            guard let url = try? URL(resolvingBookmarkData: data, options: withSecurityScope,
++                                     relativeTo: nil, bookmarkDataIsStale: &stale) else { continue }
++            resolved.append(url)
++            if stale {
++                let scoped = url.startAccessingSecurityScopedResource()
++                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++                if let fresh = try? bookmark(url) { updated[index] = fresh }
++            }
++        }
++        if updated != bookmarks {
++            var seen = Set<Data>()
++            bookmarks = updated.filter { seen.insert($0).inserted }
+         }
++        return access.update(resolved)
+     }
+ }
+diff --git a/src/MeloNX/MeloNX/Core/Extensions/RyujinxController+FilePicker.swift b/src/MeloNX/MeloNX/Core/Extensions/RyujinxController+FilePicker.swift
+index 5e399abe44b64f8f4f9f8c622392266149a0e3ad..e7200dc916c2a27780b21231ed210d0a07dd5cd4 100644
+--- a/src/MeloNX/MeloNX/Core/Extensions/RyujinxController+FilePicker.swift
++++ b/src/MeloNX/MeloNX/Core/Extensions/RyujinxController+FilePicker.swift
+@@ -17,24 +17,26 @@ extension RyujinxController {
+                 return
+             }
+             
+-            _ = url.startAccessingSecurityScopedResource()
+-            
++            guard GameFileType.isSupported(fileExtension: url.pathExtension) else {
++                AppAlerts.showSyncAlert(title: "Failed to open game", message: "Unsupported file extension")
++                return
++            }
+             do {
+                 let handle = try FileHandle(forReadingFrom: url)
+-                let fileExtension = (url.pathExtension as NSString)
+-                
+-                let gameInfo = Ryujinx.getGameInfo(arg0: handle.fileDescriptor, arg1: fileExtension, path: url)
+-                
+-                self.startGame(gameInfo)
++                defer { try? handle.close() }
++                let game = Ryujinx.getGameInfo(arg0: handle.fileDescriptor, arg1: url.pathExtension as NSString, path: url)
++                startGame(game)
+             } catch {
++                AppAlerts.showSyncAlert(title: "Failed to open game", message: error.localizedDescription)
++            }
++        case .failure(let error):
++            let failure = error as NSError
++            if failure.domain != "FileImporterManager" || failure.code != 2 {
++                AppAlerts.showSyncAlert(title: "Failed to open game", message: error.localizedDescription)
+             }
+-            
+-        case .failure(let err):
+-            print("File import failed: \(err.localizedDescription)")
+         }
+     }
+-    
+-    
++
+     public func handleAddingGame(result: Result<[URL], Error>) {
+         switch result {
+         case .success(let urls):
+@@ -42,8 +44,8 @@ extension RyujinxController {
+                 return
+             }
+             
+-            let cool = url.startAccessingSecurityScopedResource()
+-            defer { cool ? url.stopAccessingSecurityScopedResource() : () }
++            let scoped = url.startAccessingSecurityScopedResource()
++            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+             
+             do {
+                 if !GameFileType.isSupported(fileExtension: url.pathExtension) {
+@@ -67,7 +69,10 @@ extension RyujinxController {
+                 AppAlerts.showSyncAlert(title: "Failed to import", message: error.localizedDescription)
+             }
+         case .failure(let err):
+-            AppAlerts.showSyncAlert(title: "Failed to import", message: err.localizedDescription)
++            let failure = err as NSError
++            if failure.domain != "FileImporterManager" || failure.code != 2 {
++                AppAlerts.showSyncAlert(title: "Failed to import", message: err.localizedDescription)
++            }
+         }
+     }
+ 
+diff --git a/src/MeloNX/MeloNX/Core/RyujinxController.swift b/src/MeloNX/MeloNX/Core/RyujinxController.swift
+index df9735878c2cdab8175a6ca83cb8c7f54849c626..1401d45497e2706cea7441ce398caa4987fcb1e6 100644
+--- a/src/MeloNX/MeloNX/Core/RyujinxController.swift
++++ b/src/MeloNX/MeloNX/Core/RyujinxController.swift
+@@ -93,11 +93,16 @@ public enum RunningState {
+     
+     func isEntitlement() -> Bool {
+         if case .started(_, let state) = self {
+-            return state == .entitlement
++            return state == .entitlement || state == .extendedEntitlement
+         }
+         return false
+     }
+     
++    func isWaitingForJIT(_ game: GameInfo) -> Bool {
++        guard case .started(let pending, .noJIT) = self else { return false }
++        return pending.id == game.id
++    }
++
+     func hasCrashed() -> Bool {
+         if case .crashed = self {
+             return true
+@@ -113,8 +118,32 @@ public final class RyujinxController: ObservableObject {
+     
+     private init() {}
+     
++    private var openGameScope: URL?
++
++    // Hold a directly picked game through its launch wait and emulation.
++    // An early return to the library must not close a file still in use.
++    private func updateGameAccess() {
++        guard !emulationThreadActive else { return }
++        let next: URL?
++        switch isRunning {
++        case .started(let game, .noJIT), .started(let game, .none):
++            next = game.fileURL
++        default:
++            next = nil
++        }
++        guard openGameScope != next else { return }
++        openGameScope?.stopAccessingSecurityScopedResource()
++        openGameScope = nil
++        if let next, next.isFileURL, next.startAccessingSecurityScopedResource() {
++            openGameScope = next
++        }
++    }
++
+     @Published public var isRunning: RunningState = .stopped {
+-        didSet { controllerManager.refreshMotion() }
++        didSet {
++            updateGameAccess()
++            controllerManager.refreshMotion()
++        }
+     }
+     @Published public var games: [GameInfo] = []
+     @Published var settings: Options = .init(inputPath: "")
+@@ -489,122 +518,37 @@ public final class RyujinxController: ObservableObject {
+     
+     func loadGamesArray() -> [GameInfo] {
+         let fileManager = FileManager.default
+-        var romDirectories: [URL] = [.romsURL]
+-        
+-        let romFolderManager = ROMFolderManager.shared
+-        romFolderManager.loadBookmarks()
+-        
+-        for bookmarkData in romFolderManager.bookmarks {
+-            var isStale = false
+-            do {
+-                let url = try URL(
+-                    resolvingBookmarkData: bookmarkData,
+-                    options: [withSecurityScope],
+-                    relativeTo: nil,
+-                    bookmarkDataIsStale: &isStale
+-                )
+-                
+-                if isStale, fileManager.fileExists(atPath: url.path) {
+-                    _ = romFolderManager.addFolder(url: url)
+-                }
+-                
+-                if url.startAccessingSecurityScopedResource() {
+-                    romDirectories.append(url)
+-                }
+-            } catch {
+-                print("Failed to resolve bookmark: \(error)")
+-            }
+-        }
+-        
++        let romDirectories = [URL.romsURL] + ROMFolderManager.shared.libraryFolders()
++        var visited = Set<String>()
+         var games: [GameInfo] = []
+-        for romsDirectory in romDirectories {
+-            guard let enumerator = fileManager.enumerator(at: romsDirectory, includingPropertiesForKeys: nil) else {
+-                continue
+-            }
+-            
++        for directory in romDirectories {
++            guard let enumerator = fileManager.enumerator(at: directory, includingPropertiesForKeys: nil) else { continue }
+             for case let fileURL as URL in enumerator {
+-                guard GameFileType.isSupported(fileExtension: fileURL.pathExtension) else { continue }
+-                
++                guard GameFileType.isSupported(fileExtension: fileURL.pathExtension),
++                      visited.insert(fileURL.standardizedFileURL.path).inserted else { continue }
+                 do {
+                     let handle = try FileHandle(forReadingFrom: fileURL)
+-                    let fileExtension = fileURL.pathExtension as NSString
+-                    games.append(Ryujinx.getGameInfo(arg0: handle.fileDescriptor, arg1: fileExtension, path: fileURL))
++                    defer { try? handle.close() }
++                    games.append(Ryujinx.getGameInfo(arg0: handle.fileDescriptor,
++                                                     arg1: fileURL.pathExtension as NSString, path: fileURL))
+                 } catch {
+                     print("Failed to read file at \(fileURL): \(error)")
+                 }
+             }
+         }
+-        
+         return games
+     }
+-    
+-    
++
+     func loadGames() {
+-        let fileManager = FileManager.default
+-        guard let documentsDirectory = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
+-            return
+-        }
+-        
+-        var romDirectories: [URL] = [documentsDirectory.appendingPathComponent("roms")]
+-        
+-        let romFolderManager = ROMFolderManager.shared
+-        romFolderManager.loadBookmarks()
+-        
+-        for bookmarkData in romFolderManager.bookmarks {
+-            var isStale = false
+-            do {
+-                let url = try URL(
+-                    resolvingBookmarkData: bookmarkData,
+-                    options: [withSecurityScope],
+-                    relativeTo: nil,
+-                    bookmarkDataIsStale: &isStale
+-                )
+-                
+-                if isStale, fileManager.fileExists(atPath: url.path) {
+-                    _ = romFolderManager.addFolder(url: url)
+-                }
+-                
+-                if url.startAccessingSecurityScopedResource() {
+-                    romDirectories.append(url)
+-                }
+-            } catch {
+-                print("Failed to resolve bookmark: \(error)")
+-            }
+-        }
+-        
+-        let defaultRomsDirectory = documentsDirectory.appendingPathComponent("roms")
+-        if !fileManager.fileExists(atPath: defaultRomsDirectory.path) {
+-            do {
+-                try fileManager.createDirectory(at: defaultRomsDirectory, withIntermediateDirectories: true)
+-            } catch {
+-                print("Failed to create roms directory: \(error)")
+-            }
+-        }
+-        
+-        var games: [GameInfo] = []
+-        for romsDirectory in romDirectories {
+-            guard let enumerator = fileManager.enumerator(at: romsDirectory, includingPropertiesForKeys: nil) else {
+-                continue
+-            }
+-            
+-            for case let fileURL as URL in enumerator {
+-                guard GameFileType.isSupported(fileExtension: fileURL.pathExtension) else { continue }
+-                
+-                do {
+-                    let handle = try FileHandle(forReadingFrom: fileURL)
+-                    let fileExtension = fileURL.pathExtension as NSString
+-                    games.append(Ryujinx.getGameInfo(arg0: handle.fileDescriptor, arg1: fileExtension, path: fileURL))
+-                } catch {
+-                    print("Failed to read file at \(fileURL): \(error)")
+-                }
+-            }
++        do {
++            try FileManager.default.createDirectory(at: .romsURL, withIntermediateDirectories: true)
++        } catch {
++            print("Failed to create roms directory: \(error)")
+         }
+-        
+-        self.games = games
+-        
++        games = loadGamesArray()
+         sortGames(true)
+     }
+-    
++
+     func sortGames(_ isCalled: Bool = false) {
+         let nativeSettingsManager: NativeSettingsManager = .shared
+         switch nativeSettingsManager.gameSort(GameSort.none).value {
+diff --git a/src/MeloNX/MeloNX/UI/Main/ContentView.swift b/src/MeloNX/MeloNX/UI/Main/ContentView.swift
+index bd30fff9bfdc67349f8ebdb6dbc47d0180445009..0d08f24b233a6eab68b72f9bb8d5478c5b5ff1bb 100644
+--- a/src/MeloNX/MeloNX/UI/Main/ContentView.swift
++++ b/src/MeloNX/MeloNX/UI/Main/ContentView.swift
+@@ -55,7 +55,7 @@ struct ContentView: View {
+             
+             ryujinxController.loadGames()
+             
+-            try? await Task.sleep(nanoseconds: 100_000_000)
++            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+             
+             controllerManager.initAll()
+             
+@@ -65,7 +65,7 @@ struct ContentView: View {
+             
+             Air.play(AnyView(AirplayView().environmentObject(ryujinxController)))
+             
+-            try? await Task.sleep(nanoseconds: 500_000_000)
++            do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+             
+             if let gameId = ryujinxController.lastGameLaunched, let game = ryujinxController.games.first(where: { $0.titleId == gameId }) {
+                 ryujinxController.startGame(game)
+@@ -104,7 +104,7 @@ struct ContentView: View {
+         case .noJIT:
+             NoJITView(game: game)
+                 .onAppear() {
+-                    Air.play(AnyView(NoJITView(game: game).environmentObject(ryujinxController)))
++                    Air.play(AnyView(NoJITView(game: game, handlesLaunch: false).environmentObject(ryujinxController)))
+                 }
+                 .onDisappear() {
+                     if case .started(game: _, state: let state) = ryujinxController.isRunning {
+diff --git a/src/MeloNX/MeloNX/UI/Main/NoJITView.swift b/src/MeloNX/MeloNX/UI/Main/NoJITView.swift
+index 309c2cf04e1701c00f72779f4fada2a7d4ccfc8e..30a09b7085776074e3a923d2453e6128fde371d2 100644
+--- a/src/MeloNX/MeloNX/UI/Main/NoJITView.swift
++++ b/src/MeloNX/MeloNX/UI/Main/NoJITView.swift
+@@ -1,5 +1,5 @@
+ //
+-//  JITPopover.swift
++//  NoJITView.swift
+ //  MeloNX
+ //
+ //  Created by Stossy11 on 10/11/2025.
+@@ -9,13 +9,10 @@ import SwiftUI
+ 
+ struct NoJITView: View {
+     var game: GameInfo
+-    @Environment(\.presentationMode) var presentationMode
++    var handlesLaunch = true
+     @EnvironmentObject var ryujinxController: RyujinxController
+     @ObservedObject public var nativeSettingsManager = NativeSettingsManager.shared
+     
+-    @State private var isJIT: Bool = false
+-    @State private var pulseAnimation: Bool = false
+-    
+     var body: some View {
+         VStack(spacing: 20) {
+             ZStack {
+@@ -97,22 +94,21 @@ struct NoJITView: View {
+         }
+         .padding(24)
+         .frame(maxWidth: 400)
+-        .onAppear {
+-            pulseAnimation = true
+-            
+-            EnableJIT.enableJIT(nativeSettingsManager.jitProvider(JITProvider.disabled).value)
+-            
+-            Task.detached {
+-                while !jitEnabled() {
+-                    try? await Task.sleep(nanoseconds: 200_000_000)
+-                }
+-                
+-                await MainActor.run {
+-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+-                        ryujinxController.startGame(game)
+-                    }
++        .task(id: game.id) { await waitForLaunch() }
++    }
++
++    @MainActor
++    private func waitForLaunch() async {
++        guard handlesLaunch, !Task.isCancelled, ryujinxController.isRunning.isWaitingForJIT(game) else { return }
++        EnableJIT.enableJIT(nativeSettingsManager.jitProvider(JITProvider.disabled).value)
++        while !Task.isCancelled, ryujinxController.isRunning.isWaitingForJIT(game) {
++            if ryujinxController.isJITEnabled {
++                withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
++                    ryujinxController.startGame(game)
+                 }
++                return
+             }
++            do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
+         }
+     }
+ }
+diff --git a/src/MeloNX/MeloNX/UI/Main/Pre26/Pre26TabView.swift b/src/MeloNX/MeloNX/UI/Main/Pre26/Pre26TabView.swift
+index 98119620f882df8fd3cfcd1528c6567cd6c6ac93..0fdf03421ee88d6ef8e7dbaf2f1e01cca15faeca 100644
+--- a/src/MeloNX/MeloNX/UI/Main/Pre26/Pre26TabView.swift
++++ b/src/MeloNX/MeloNX/UI/Main/Pre26/Pre26TabView.swift
+@@ -109,7 +109,7 @@ class Pre26TabBarController: UIViewController {
+             tabBarStackView.addArrangedSubview(button)
+         }
+         
+-        let tabBarHeight: CGFloat = AlertHandlers.topWindow().bounds.height / 10
++        let tabBarHeight: CGFloat = view.bounds.height / 10
+         tabBarHeightConstraint =
+             tabBarContainer.heightAnchor.constraint(equalToConstant: tabBarHeight)
+         tabBarHeightConstraint?.isActive = true
+@@ -156,7 +156,7 @@ class Pre26TabBarController: UIViewController {
+         label.translatesAutoresizingMaskIntoConstraints = false
+         
+         let stackView = UIStackView(arrangedSubviews: [imageView, label])
+-        stackView.axis = AlertHandlers.topWindow().bounds.height > AlertHandlers.topWindow().bounds.width ? .vertical : .horizontal
++        stackView.axis = view.bounds.height > view.bounds.width ? .vertical : .horizontal
+         stackView.spacing = 4
+         stackView.alignment = .center
+         stackView.isUserInteractionEnabled = false
+@@ -201,9 +201,9 @@ class Pre26TabBarController: UIViewController {
+     }
+     
+     public func updateTabButtonLayouts() {
+-        let isPortrait = AlertHandlers.topWindow().bounds.height > AlertHandlers.topWindow().bounds.width
++        let isPortrait = view.bounds.height > view.bounds.width
+         
+-        let tabBarHeight: CGFloat = AlertHandlers.topWindow().bounds.height / 10
++        let tabBarHeight: CGFloat = view.bounds.height / 10
+         tabBarHeightConstraint?.constant = tabBarHeight
+ 
+         for button in tabBarButtons {
+diff --git a/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift b/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
+index cec234f4696ded99e08b2b18aaf0ca858ad42178..495379ad82546a5bb60f031cf6a5bdb9ebb1d7c3 100644
+--- a/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
++++ b/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
+@@ -124,7 +124,8 @@ struct PerGameSettingsView: View {
+     }
+     
+     var isPortrait: Bool {
+-        AlertHandlers.topWindow().bounds.height > AlertHandlers.topWindow().bounds.width
++        guard let bounds = AppAlerts.activeWindow()?.bounds else { return true }
++        return bounds.height > bounds.width
+     }
+     
+     init(_ titleId: String) {
+diff --git a/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift b/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
+index 48371fb4311ff13d235f9e1108aecfd190a0107d..b8d05290a1b161a8f7db5a003028703ca1cc55d4 100644
+--- a/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
++++ b/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
+@@ -165,7 +165,8 @@ struct SettingsView: View {
+     }
+     
+     var isPortrait: Bool {
+-        AlertHandlers.topWindow().bounds.height > AlertHandlers.topWindow().bounds.width
++        guard let bounds = AppAlerts.activeWindow()?.bounds else { return true }
++        return bounds.height > bounds.width
+     }
+     
+     // MARK: - Body
+@@ -1147,6 +1148,7 @@ struct FolderListView: View {
+                     
+                     Button(role: .destructive) {
+                         folderManager.bookmarks.removeAll(where: { $0 == path })
++                        RyujinxController.shared.loadGames()
+                     } label: {
+                         Image(systemName: "xmark.circle.fill")
+                             .foregroundColor(.secondary)
+@@ -1158,10 +1160,17 @@ struct FolderListView: View {
+             
+             Button {
+                 FileImporterManager.shared.importFiles(types: [.folder]) { result in
+-                    if case .success(let paths) = result {
+-                        for url in paths {
+-                            let _ = folderManager.addFolder(url: url)
++                    switch result {
++                    case .success(let paths):
++                        if paths.allSatisfy({ folderManager.addFolder(url: $0) }) {
+                             RyujinxController.shared.loadGames()
++                        } else {
++                            AppAlerts.showSyncAlert(title: "Could not add folder", message: "Select a readable folder in Files.")
++                        }
++                    case .failure(let error):
++                        let failure = error as NSError
++                        if failure.domain != "FileImporterManager" || failure.code != 2 {
++                            AppAlerts.showSyncAlert(title: "Could not add folder", message: error.localizedDescription)
+                         }
+                     }
+                 }

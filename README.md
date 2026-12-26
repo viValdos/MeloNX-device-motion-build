@@ -1,6 +1,6 @@
 # MeloNX device motion and mod manager test build
 
-This branch builds an unsigned MeloNX 2.7 IPA for personal signing and testing. It applies the original motion patch, then the mod manager, loader, add-on and controller fixes. The workflow accepts only the pinned upstream commit and tree.
+This branch builds an unsigned MeloNX 2.7 IPA for personal signing and testing. It applies the original motion patch, then the mod manager, loader, add-on, controller and session fixes. The workflow accepts only the pinned upstream commit and tree.
 
 ## Try the mod manager
 
@@ -18,4 +18,6 @@ The loader reads `games/<title ID>/mods.json`. This branch adds per-file patch s
 
 Run **Actions → Build MeloNX device motion → Run workflow** on this branch. Automated checks exercise the motion code with simulated sensors, the Swift folder store with temporary files, native loader discovery with Swift-generated settings, ZIP extraction, and update and DLC handling with synthetic inputs. The workflow builds the iOS Release target and verifies the app bundle before packaging. Artifacts expire after seven days.
 
-Back up app data before testing. The build is unsigned. Picker behavior, motion hardware and in-game results need verification on a signed device.
+The session tests exercise launch cancellation, repeated scans, folder access and picker callbacks using test doubles. After packaging, a temporary iPhone Simulator app runs the actual mod sheet against synthetic folders when the runner has an iPhone runtime. The simulator app only sets the picker's starting folder. Its separate test log identifies unavailable Files providers and skipped checks.
+
+Back up app data before testing. The build is unsigned. Picker behavior with your signing setup, motion hardware and in-game results need verification on a signed device.
