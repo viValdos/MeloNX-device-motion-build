@@ -1,0 +1,291 @@
+diff --git a/src/MeloNX/MeloNX/Core/Controllers/BaseController.swift b/src/MeloNX/MeloNX/Core/Controllers/BaseController.swift
+index f172eb6d0ed1aa4b7c3c270239daaa47cb676663..33f4b33a2ed5d99b3c5577d6e8ec979b053af5ec 100644
+--- a/src/MeloNX/MeloNX/Core/Controllers/BaseController.swift
++++ b/src/MeloNX/MeloNX/Core/Controllers/BaseController.swift
+@@ -33,9 +33,6 @@ class BaseController: Equatable, Identifiable {
+     // Motion
+     var orientation: UIDeviceOrientation = UIDevice.current.orientation == .unknown ? .landscapeLeft : UIDevice.current.orientation
+     let motionOperation = OperationQueue()
+-    var lastAccel = SIMD3<Float>(repeating: 0)
+-    var lastGyro = SIMD3<Float>(repeating: 0)
+-    let filterAlpha: Float = 0.05
+     let motionSubmitInterval: UInt64 = 10_000_000 // 100Hz, in nanoseconds
+     var lastMotionSubmit: UInt64 = 0
+     // Accessed only on motionQueue.
+@@ -81,9 +78,9 @@ class BaseController: Equatable, Identifiable {
+         
+     }
+     
+-    public func attach(_ index: Int, controllerType: ControllerType) {
++    public func attach(_ index: Int, controllerType: ControllerType) -> Bool {
+         setupController()
+-        Ryujinx.attachGamepad(self.pointer, self.name, controllerType == .handheld ? 8 : index, controllerType)
++        return Ryujinx.attachGamepad(self.pointer, self.name, controllerType == .handheld ? 8 : index, controllerType)
+     }
+     
+     public func setupController() {
+diff --git a/src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift b/src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift
+index 2a6b3c7246d235a37caed099413b4d6393247065..243892aa2b34da3461335504ac06e3c3698737e9 100644
+--- a/src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift
++++ b/src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift
+@@ -75,6 +75,7 @@ class ControllerManager: ObservableObject {
+             }
+             
+             for controller in controllersToRemove {
++                self.attachedControllerIds.remove(controller.id)
+                 controller.cleanup()
+                 self._privAllControllers.removeAll { $0 === controller }
+             }
+@@ -160,8 +161,9 @@ class ControllerManager: ObservableObject {
+                     cont.controllerType ?= config.controllerType(for: playerIndex)
+                 }
+                 
+-                cont.attach(playerIndex, controllerType: cont.controllerType)
+-                attachedControllerIds.insert(cont.id)
++                if cont.attach(playerIndex, controllerType: cont.controllerType) {
++                    attachedControllerIds.insert(cont.id)
++                }
+                 
+                 playerIndex += 1
+             }
+diff --git a/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift b/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
+index fed7cb837d2ea90397833bf67b475d4b4856a41c..fa84246e929c30486bc1096140e5b6de408a57eb 100644
+--- a/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
++++ b/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
+@@ -39,7 +39,14 @@ extension BaseController {
+ 
+         motionQueue.sync {
+             guard isActive else { return }
+-            if let source, motionSource == source { return }
++            if let source, motionSource == source {
++                // A platform interruption can end delivery without changing our selection.
++                switch source {
++                case .device where motionManager.isDeviceMotionActive: return
++                case .controller where nativeController?.motion?.valueChangedHandler != nil: return
++                default: break
++                }
++            }
+ 
+             stopMotionUpdates()
+ 
+@@ -82,7 +89,7 @@ extension BaseController {
+         motion.sensorsActive = true
+     }
+ 
+-    private func startDeviceMotion(generation: UInt64) {
++    private func startDeviceMotion(generation: UInt64, canRetry: Bool = true) {
+         motionManager.deviceMotionUpdateInterval = 1.0 / 60.0 // 60Hz
+         motionManager.startDeviceMotionUpdates(to: motionOperation) { [weak self] (data, error) in
+             guard let self = self else { return }
+@@ -91,6 +98,15 @@ extension BaseController {
+                 self.motionQueue.async { [weak self] in
+                     guard let self, self.motionGeneration == generation else { return }
+                     self.stopMotionUpdates()
++                    guard canRetry else { return }
++                    // One retry per activation. Pause, detach or a source change invalidates it.
++                    let retryGeneration = self.motionGeneration
++                    self.motionQueue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
++                        guard let self, self.isActive, self.motionGeneration == retryGeneration,
++                              self.motionSource == nil, self.motionManager.isDeviceMotionAvailable else { return }
++                        self.motionSource = .device
++                        self.startDeviceMotion(generation: retryGeneration, canRetry: false)
++                    }
+                 }
+                 return
+             }
+diff --git a/src/MeloNX/MeloNX/Core/Models/ControllerMapping.swift b/src/MeloNX/MeloNX/Core/Models/ControllerMapping.swift
+index 763094601fec56bc23f4f540997ece1338d59c96..21759191d57dc8b2a341dd20009822bebf1d9497 100644
+--- a/src/MeloNX/MeloNX/Core/Models/ControllerMapping.swift
++++ b/src/MeloNX/MeloNX/Core/Models/ControllerMapping.swift
+@@ -173,7 +173,8 @@ struct ControllerMapping: Codable, Hashable {
+         rightStick = try container.decodeIfPresent(StickMapping.self, forKey: .rightStick) ?? standard.rightStick
+         triggerThreshold = try container.decodeIfPresent(Float.self, forKey: .triggerThreshold) ?? standard.triggerThreshold
+         motionEnabled = try container.decodeIfPresent(Bool.self, forKey: .motionEnabled) ?? standard.motionEnabled
+-        deviceMotionMode = try container.decodeIfPresent(DeviceMotionMode.self, forKey: .deviceMotionMode) ?? .auto
++        // A mode from a newer build must not invalidate every saved controller.
++        deviceMotionMode = (try? container.decode(DeviceMotionMode.self, forKey: .deviceMotionMode)) ?? .auto
+     }
+     
+     subscript(button: VirtualControllerButton) -> PhysicalInput {
+diff --git a/src/MeloNX/MeloNX/Core/Ryujinx.swift b/src/MeloNX/MeloNX/Core/Ryujinx.swift
+index f477968f7560a9fb244ea04bf590a29978ce2a4c..8b2e0d2d4d0d78b05311af6c6e1cdf6ea200a7a8 100644
+--- a/src/MeloNX/MeloNX/Core/Ryujinx.swift
++++ b/src/MeloNX/MeloNX/Core/Ryujinx.swift
+@@ -63,8 +63,8 @@ final class Ryujinx {
+         return GameInfo(MeloNX.get_game_info(arg0, arg1Ptr), url: path)
+     }
+     
+-    static func attachGamepad(_ id: UnsafeMutableRawPointer?, _ name: String, _ index: Int, _ type: ControllerType) {
+-        _ = name.withCString { MeloNX.attach_gamepad($0, id, Int32(index), type)  }
++    static func attachGamepad(_ id: UnsafeMutableRawPointer?, _ name: String, _ index: Int, _ type: ControllerType) -> Bool {
++        name.withCString { MeloNX.attach_gamepad($0, id, Int32(index), type) != nil }
+     }
+     
+     static func detachGamepad(_ id: UnsafeMutableRawPointer?) {
+@@ -278,137 +278,6 @@ final class Ryujinx {
+         toggle_pause_emulation(pause)
+     }
+ 
+-    /*
+-    static func initialize_dualmapped() -> Bool {
+-        MeloNX.initialize_dualmapped()
+-    }
+-
+-
+-    static func getDlcList(titleId: String, path: String) -> DlcNcaList {
+-        titleId.withCString { titlePtr in
+-            path.withCString { pathPtr in
+-                return MeloNX.get_dlc_nca_list(titlePtr, pathPtr)
+-            }
+-        }
+-    }
+-
+-    static func installFirmware(at path: String) -> (string: String, isError: Bool) {
+-        guard let firmware = (path.withCString { MeloNX.install_firmware($0) }) else { return ("Failed to get error.", true) }
+-        var string = String(cString: firmware)
+-        let isErr = string.hasSuffix("✖")
+-        string.removeLast()
+-        defer { MeloNX.free_firmware_version(firmware) }
+-        return (string, isErr)
+-    }
+-
+-    static var installedFirmwareVersion: String {
+-        guard let firmware = MeloNX.installed_firmware_version() else { return "" }
+-        defer { MeloNX.free_firmware_version(firmware) }
+-        return String(cString: firmware)
+-    }
+-
+-    static func pauseEmulation(_ shouldPause: Bool) {
+-        MeloNX.pause_emulation(shouldPause)
+-    }
+-
+-    static func stopEmulation() {
+-        MeloNX.stop_emulation()
+-    }
+-
+-    static func mainRyu(argv: [String]) -> Int {
+-        return argv.withCStrings { cStrings, argc in
+-            Int(MeloNX.main_ryujinx_sdl(argc, cStrings))
+-        }
+-    }
+-    
+-    static func changeControllerInfo(argv: [String]) {
+-        argv.withCStrings { cStrings, argc in
+-            MeloNX.set_gamepad_configuration(argc, cStrings)
+-        }
+-    }
+-
+-    static func updateSettingsExternal(argv: [String]) -> Int {
+-        return argv.withCStrings { cStrings, argc in
+-            Int(MeloNX.update_settings_external(argc, cStrings))
+-        }
+-    }
+-    
+-    static func setViewSize(width: Int, height: Int) {
+-        MeloNX.set_view_size(Int32(width), Int32(height))
+-    }
+-
+-    static var currentFPS: Int {
+-        Int(MeloNX.get_current_fps())
+-    }
+-    
+-    static var currentVolume: Float {
+-        get {
+-            MeloNX.get_game_volume()
+-        } set {
+-            MeloNX.set_game_volume(newValue)
+-        }
+-    }
+-
+-
+-    static func touchBegan(x: Float, y: Float, index: Int) {
+-        MeloNX.touch_began(x, y, Int32(index))
+-    }
+-
+-    static func touchMoved(x: Float, y: Float, index: Int) {
+-        MeloNX.touch_moved(x, y, Int32(index))
+-    }
+-
+-    static func touchEnded(index: Int) {
+-        MeloNX.touch_ended(Int32(index))
+-    }
+-
+-    static func refreshAccountManager() {
+-        MeloNX.refresh_account_manager()
+-    }
+-
+-    static func createAccount(name: String, image: Data) {
+-        name.withCString { namePtr in
+-            image.withUnsafeBytes { bufferpointer in
+-                let imagePtr = bufferpointer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+-                
+-                MeloNX.create_account(namePtr, imagePtr, Int32(image.count))
+-            }
+-        }
+-    }
+-
+-    static func openUser(userId: String) {
+-        userId.withCString { MeloNX.open_user($0) }
+-    }
+-
+-    static func closeUser(userId: String) {
+-        userId.withCString { MeloNX.close_user($0) }
+-    }
+-    
+-    static func attachGamepad(_ id: UnsafeMutableRawPointer?, _ name: String) {
+-        _ = name.withCString { MeloNX.attach_gamepad($0, id)  }
+-    }
+-    
+-    static func detachGamepad(_ id: UnsafeMutableRawPointer?) {
+-        MeloNX.detach_gamepad(id)
+-    }
+-
+-    static func setGamepadButtonState(_ id: UnsafeMutableRawPointer?, buttonId: Int, pressed: Bool) {
+-        print("Gamepad button State \(Int32(buttonId)), pressed \(pressed)")
+-        MeloNX.set_gamepad_button_state(id, Int32(buttonId), pressed ? 1 : 0)
+-    }
+-
+-    static func setGamepadStickAxis(_ id: UnsafeMutableRawPointer?, stickId: Int, x: Float, y: Float) {
+-        MeloNX.set_gamepad_stick_axis(id, Int32(stickId), x, y)
+-    }
+-    
+-    static func setGamepadMotion(_ id: UnsafeMutableRawPointer?, motionType: Int, axis: SIMD3<Float>) {
+-        MeloNX.set_gamepad_motion_axis(id, Int32(motionType), axis.x, axis.y, axis.z)
+-    }
+-
+-    static var avatars: AvatarArray {
+-        MeloNX.get_avatars()
+-    }
+-     */
+ }
+ 
+ fileprivate extension Array where Element == String {
+diff --git a/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift b/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift
+index 03e896bbdceadf5eee16c3237c01d4c48a2c41fa..f29d01a016478b6ff2541a723f71c208d123ae48 100644
+--- a/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift
++++ b/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift
+@@ -152,7 +152,8 @@ struct InGameConfigView: View {
+         }
+         .padding(.top)
+         .onAppear {
+-            controllerManager.refreshControllersList()
++            // Opening the chooser must not replace a custom selection with defaults.
++            controllerManager.refreshControllersList(true)
+         }
+         .onDisappear {
+             controllerManager.refreshControllersList(true)
+diff --git a/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerMappingView.swift b/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerMappingView.swift
+index 379b2fd2bea9fc46b1babf9c9675b17f2a5408b9..e1b801aa13e56fce77636f5e5a0b0fe263589be4 100644
+--- a/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerMappingView.swift
++++ b/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerMappingView.swift
+@@ -157,7 +157,9 @@ struct ControllerMappingView: View {
+                     }
+                 }
+ 
+-                if controller.nativeController?.motion != nil, !controller.usesDeviceHandlers {
++                if let profile = controller.nativeController?.motion,
++                   (mapping.deviceMotionMode == .auto && profile.hasRotationRate) ||
++                   (mapping.deviceMotionMode == .off && !controller.usesDeviceHandlers) {
+                     Toggle("Controller Motion", isOn: $mapping.motionEnabled)
+                 }
+             } footer: {

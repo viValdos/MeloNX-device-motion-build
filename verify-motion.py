@@ -172,6 +172,11 @@ for mode in DeviceMotionMode.allCases {
     require(json["deviceMotionMode"] as? String == mode.rawValue, "stable JSON key/value")
 }
 print("PASS: old JSON migration and all policy round trips")
+let unknownMode = Data(#"{"Pad A":{"motionEnabled":false,"deviceMotionMode":"future"},"Pad B":{"motionEnabled":false}}"#.utf8)
+let recovered = try JSONDecoder().decode([String: ControllerMapping].self, from: unknownMode)
+require(recovered.count == 2 && recovered["Pad A"]?.deviceMotionMode == .auto &&
+        recovered["Pad B"]?.motionEnabled == false, "unknown mode must not lose other profiles")
+print("PASS: unknown motion mode preserves both saved controller profiles")
 
 var routingCases = 0
 for mode in DeviceMotionMode.allCases {
@@ -283,6 +288,42 @@ controller.isActive = false
 controller.setupMotion()
 require(!controller.motionManager.isDeviceMotionActive, "do not restart disconnected controller")
 print("PASS: actual Swift conversions, landscape retention, stale callbacks, zeroing, resume/error/unavailable/disconnected")
+
+let interrupted = BaseController()
+store.current = .standard()
+store.current.deviceMotionMode = .always
+interrupted.setupMotion()
+let beforeInterrupt = interrupted.motionManager.handler!
+interrupted.motionManager.stopDeviceMotionUpdates()
+interrupted.setupMotion()
+require(interrupted.motionManager.isDeviceMotionActive && interrupted.motionManager.starts == 2,
+        "refresh a sensor stopped by the platform")
+Ryujinx.samples.removeAll()
+beforeInterrupt(sample, nil)
+interrupted.drain()
+require(Ryujinx.samples.isEmpty, "old generation ignored after sensor restart")
+let transientError = NSError(domain: "test", code: 23)
+interrupted.motionManager.handler?(nil, transientError)
+interrupted.drain()
+let deadline = Date().addingTimeInterval(5)
+while Date() < deadline && !interrupted.motionQueue.sync(execute: { interrupted.motionManager.isDeviceMotionActive }) {
+    Thread.sleep(forTimeInterval: 0.02)
+}
+interrupted.drain()
+require(interrupted.motionManager.isDeviceMotionActive && interrupted.motionManager.starts == 3, "one automatic retry")
+interrupted.motionManager.handler?(nil, transientError)
+interrupted.drain()
+let paused = BaseController()
+paused.setupMotion()
+paused.motionManager.handler?(nil, transientError)
+paused.drain()
+paused.stopMotion()
+Thread.sleep(forTimeInterval: 0.80)
+interrupted.drain()
+paused.drain()
+require(!interrupted.motionManager.isDeviceMotionActive && interrupted.motionManager.starts == 3, "persistent errors are bounded")
+require(!paused.motionManager.isDeviceMotionActive && paused.motionManager.starts == 1, "pause cancels a delayed restart")
+print("PASS: platform interruption, single retry, cancellation on stop, no retry loop")
 '''
 
 
