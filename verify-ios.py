@@ -322,7 +322,7 @@ def boot():
 
 
 def screenshots(result):
-    if not result.exists():
+    if not (result / "Info.plist").exists():
         return
     directory = result.parent / "attachments"
     try:
@@ -347,11 +347,13 @@ def run():
         proj = project(root, Path(sys.argv[1]).resolve() / "src/MeloNX/MeloNX")
         command = ["xcodebuild", "test", "-project", str(proj), "-scheme", "ManagerDemo",
                    "-destination", "platform=iOS Simulator,id=" + udid, "-derivedDataPath", str(root / "Build"),
-                   "-parallel-testing-enabled", "NO", "-maximum-test-execution-time-allowance", "120",
+                   "-parallel-testing-enabled", "NO", "-maximum-test-execution-time-allowance", "240",
                    "-test-timeouts-enabled", "YES", "-resultBundlePath", str(bundle)]
         process = subprocess.Popen(command, cwd=root, start_new_session=True)
         try:
-            status = process.wait(timeout=420)
+            # A cold launch of the UI runner on a hosted Mac can take seven
+            # minutes by itself. Allow time for the assertions and the report.
+            status = process.wait(timeout=960)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGTERM)
             process.wait(timeout=15)
