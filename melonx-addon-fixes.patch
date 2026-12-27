@@ -398,16 +398,17 @@ index a67d36577cde3a16d2eadea19827788daebcc004..4445ad4fdd1f9944f2df3215403ee784
      }
  }
 diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/UpdateManagerSheet.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/UpdateManagerSheet.swift
-index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3629539a9 100644
+index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..fe63e47b233d4b83cc6c6653d08838ea9d1759f3 100644
 --- a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/UpdateManagerSheet.swift
 +++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/UpdateManagerSheet.swift
-@@ -14,16 +14,18 @@ struct UpdateManagerSheet: View {
+@@ -14,16 +14,19 @@ struct UpdateManagerSheet: View {
      @EnvironmentObject var ryujinxController: RyujinxController
      @State private var updates: [UpdateItem] = []
      var game: GameInfo?
 -    @State private var jsonURL: URL? = nil
 +    @State private var storage: AddonFileStore?
 +    @State private var issue: String?
++    @State private var librarySelection: String?
 +    private var jsonURL: URL? { storage?.index }
      @Environment(\.dismiss) var dismiss
      
@@ -423,7 +424,7 @@ index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3
          
          init(url: URL, filename: String, relativePath: String, isSelected: Bool = false) {
              self.url = url
-@@ -36,7 +38,10 @@ struct UpdateManagerSheet: View {
+@@ -36,7 +39,10 @@ struct UpdateManagerSheet: View {
      var body: some View {
          NavigationView {
              List {
@@ -435,14 +436,22 @@ index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3
                      emptyStateView
                  } else {
                      ForEach(updates) { update in
-@@ -61,6 +66,7 @@ struct UpdateManagerSheet: View {
+@@ -61,12 +67,12 @@ struct UpdateManagerSheet: View {
                      } label: {
                          Label("Add Update", systemImage: "plus")
                      }
 +                    .disabled(storage == nil)
                  }
              }
-             .onAppear {
+-            .onAppear {
+-                loadData()
+-            }
+         }
++        .onAppear { beginEditing() }
++        .onDisappear { refreshLibraryIfNeeded() }
+     }
+     
+     private var emptyStateView: some View {
 @@ -100,17 +106,6 @@ struct UpdateManagerSheet: View {
      }
      
@@ -470,7 +479,7 @@ index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3
              Button(role: .destructive) {
                  if let index = updates.firstIndex(where: { $0.relativePath == update.relativePath }) {
                      removeUpdate(at: IndexSet(integer: index))
-@@ -135,182 +130,103 @@ struct UpdateManagerSheet: View {
+@@ -135,182 +130,121 @@ struct UpdateManagerSheet: View {
              }
          }
      }
@@ -567,8 +576,9 @@ index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3
          } catch {
 -            print("Failed to read JSON: \(error)")
 -            createDefaultJSON()
--        }
--    }
++            issue = "Could not read updates.json. The file was left unchanged. \(error.localizedDescription)"
+         }
+     }
 -    
 -    private func createDefaultJSON() {
 -        guard let jsonURL = jsonURL else { return }
@@ -584,10 +594,25 @@ index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3
 -            updates = []
 -        } catch {
 -            print("Failed to create default JSON: \(error)")
-+            issue = "Could not read updates.json. The file was left unchanged. \(error.localizedDescription)"
-         }
+-        }
++
++    private var selectedPath: String? {
++        updates.first(where: { $0.isSelected })?.relativePath
      }
 -    
++
++    private func beginEditing() {
++        loadData()
++        librarySelection = selectedPath
++    }
++
++    // Both Done and swipe dismissal should reflect the saved update.
++    // Avoid rescanning every library folder for each tap or a reverted selection.
++    private func refreshLibraryIfNeeded() {
++        guard storage != nil, librarySelection != selectedPath else { return }
++        librarySelection = selectedPath
++        ryujinxController.loadGames()
++    }
 +
      private func handleFileImport(result: Result<[URL], Error>) {
 +        guard let storage else { return }
@@ -663,7 +688,8 @@ index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3
 -            updates.append(contentsOf: newUpdates)
 +            updates.append(contentsOf: added)
              saveJSON()
-             ryujinxController.loadGames()
+-            ryujinxController.loadGames()
++            refreshLibraryIfNeeded()
          case .failure(let error):
 -            print("File import failed: \(error.localizedDescription)")
 +            let failure = error as NSError
@@ -675,8 +701,10 @@ index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3
 -    
 +
      private func toggleSelection(_ update: UpdateItem) {
-         let nowSelected = !update.isSelected
+-        let nowSelected = !update.isSelected
 -        updates.forEach { $0.isSelected = $0.relativePath == update.relativePath && nowSelected }
++        guard let current = updates.first(where: { $0.id == update.id }) else { return }
++        let nowSelected = !current.isSelected
 +        for index in updates.indices {
 +            updates[index].isSelected = nowSelected && updates[index].relativePath == update.relativePath
 +        }
@@ -699,15 +727,20 @@ index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3
 +            try storage.remove(updateToRemove.url)
              updates.remove(at: index)
              saveJSON()
-             ryujinxController.loadGames()
+-            ryujinxController.loadGames()
++            refreshLibraryIfNeeded()
          } catch {
 -            print("Failed to remove update: \(error)")
 +            issue = error.localizedDescription
          }
      }
      
-@@ -323,9 +239,11 @@ struct UpdateManagerSheet: View {
-                 "selected": updates.first(where: { $0.isSelected })?.relativePath ?? ""
+@@ -320,12 +254,14 @@ struct UpdateManagerSheet: View {
+         do {
+             let jsonDict: [String: Any] = [
+                 "paths": updates.map { $0.relativePath },
+-                "selected": updates.first(where: { $0.isSelected })?.relativePath ?? ""
++                "selected": selectedPath ?? ""
              ]
              let data = try JSONSerialization.data(withJSONObject: jsonDict, options: .prettyPrinted)
 -            try data.write(to: jsonURL)

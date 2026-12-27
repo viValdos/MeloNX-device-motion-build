@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise the actual mod sheet on an available iPhone Simulator.
+"""Exercise the actual mod and update sheets on an available iPhone Simulator.
 
-The host contains only the SwiftUI sheet, its real filesystem store and synthetic
-fixtures. The emulator, external providers and device signing are not part of
-this test. The app sheet and store are compiled unchanged.
+The host uses the real SwiftUI sheets and stores with synthetic files. The
+library probe reads the saved update without running a game. External providers,
+signing and emulation are outside this test.
 """
 import json
 import os
@@ -21,10 +21,12 @@ import SwiftUI
 import Foundation
 import UIKit
 import UniformTypeIdentifiers
+import Combine
 
 struct GameInfo {
     var titleId: String {
         let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--updates") { return "0100abcd1234c000" }
         if arguments.contains("--pack") { return "0100abcd1234d000" }
         return arguments.contains("--paste") ? "0100abcd1234f000" : "0100abcd1234e000"
     }
@@ -39,6 +41,52 @@ nonisolated enum Zip {
 extension URL {
     func openInFiles(completion: (@MainActor @Sendable (Bool) -> Void)? = nil) { completion?(false) }
 }
+
+// The update test switches local fixtures. It never presents an external picker.
+struct FileImporterManager {
+    static let shared = Self()
+    func importFiles(types: [UTType], allowMultiple: Bool, completion: (Result<[URL], Error>) -> Void) {
+        preconditionFailure("Unexpected file picker in the update test")
+    }
+}
+
+final class RyujinxController: ObservableObject {
+    @Published var summary = "A.bin / 0"
+    private var reloads = 0
+    private let store = try! AddonFileStore(documents: .documentsDirectory,
+                                           titleID: GameInfo().titleId, kind: .updates)
+    init() {
+        let files = ["A.bin", "B.bin"]
+        try! FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: store.index.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for file in files { try! Data(file.utf8).write(to: store.directory.appendingPathComponent(file)) }
+        let paths = files.map { store.relativePath($0) }
+        let data = try! JSONSerialization.data(withJSONObject: ["paths": paths, "selected": paths[0]] as [String: Any])
+        try! data.write(to: store.index, options: .atomic)
+    }
+    func loadGames() {
+        let data = try! Data(contentsOf: store.index)
+        let json = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let path = json["selected"] as! String
+        reloads += 1
+        summary = (path.isEmpty ? "Base" : (path as NSString).lastPathComponent) + " / \(reloads)"
+    }
+}
+
+struct UpdateDemo: View {
+    @StateObject private var library = RyujinxController()
+    @State private var editing = false
+    var body: some View {
+        VStack {
+            Text(library.summary)
+            Button("Manage Updates") { editing = true }
+        }
+        .sheet(isPresented: $editing) {
+            UpdateManagerSheet(game: GameInfo()).environmentObject(library)
+        }
+    }
+}
+
 @main struct ManagerDemo: App {
     static var shared: URL { FileManager.default.temporaryDirectory.appendingPathComponent("Copied Folder", isDirectory: true) }
     static var pack: URL { FileManager.default.temporaryDirectory.appendingPathComponent("Sample Pack", isDirectory: true) }
@@ -59,21 +107,28 @@ extension URL {
     }
     var body: some Scene {
         WindowGroup {
-            ModsManagerSheet(game: GameInfo()).onAppear {
-                if ProcessInfo.processInfo.arguments.contains("--paste") {
-                    let url = ProcessInfo.processInfo.arguments.contains("--pack") ? Self.pack : Self.shared
-                    let item = NSItemProvider()
-                    item.suggestedName = url.lastPathComponent
-                    item.registerFileRepresentation(forTypeIdentifier: UTType.folder.identifier, fileOptions: [], visibility: .all) { reply in
-                        reply(url, false, nil)
-                        return nil
-                    }
-                    item.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { reply in
-                        reply(url.dataRepresentation, nil)
-                        return nil
-                    }
-                    UIPasteboard.general.setItemProviders([item], localOnly: true, expirationDate: Date().addingTimeInterval(180))
+            if ProcessInfo.processInfo.arguments.contains("--updates") {
+                UpdateDemo()
+            } else {
+                modDemo
+            }
+        }
+    }
+    private var modDemo: some View {
+        ModsManagerSheet(game: GameInfo()).onAppear {
+            if ProcessInfo.processInfo.arguments.contains("--paste") {
+                let url = ProcessInfo.processInfo.arguments.contains("--pack") ? Self.pack : Self.shared
+                let item = NSItemProvider()
+                item.suggestedName = url.lastPathComponent
+                item.registerFileRepresentation(forTypeIdentifier: UTType.folder.identifier, fileOptions: [], visibility: .all) { reply in
+                    reply(url, false, nil)
+                    return nil
                 }
+                item.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { reply in
+                    reply(url.dataRepresentation, nil)
+                    return nil
+                }
+                UIPasteboard.general.setItemProviders([item], localOnly: true, expirationDate: Date().addingTimeInterval(180))
             }
         }
     }
@@ -96,6 +151,37 @@ final class ManagerTests: XCTestCase {
     private func waitForValue(_ item: XCUIElement, _ value: String) -> Bool {
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: item)
         return XCTWaiter.wait(for: [expectation], timeout: 12) == .completed
+    }
+
+    @MainActor
+    func testUpdateSelectionOnDismissal() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--updates"]
+        app.launch()
+        let open = app.buttons["Manage Updates"].firstMatch
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "B.bin")).firstMatch
+        let done = app.buttons["Done"].firstMatch
+        XCTAssertTrue(app.staticTexts["A.bin / 0"].firstMatch.waitForExistence(timeout: 35))
+        open.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 12), String(app.debugDescription.prefix(3200)))
+        row.tap()
+        done.tap()
+        XCTAssertTrue(app.staticTexts["B.bin / 1"].firstMatch.waitForExistence(timeout: 12))
+        open.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 12))
+        row.tap()
+        app.navigationBars["Sample Updates"].firstMatch.swipeDown(velocity: .fast)
+        XCTAssertTrue(app.staticTexts["Base / 2"].firstMatch.waitForExistence(timeout: 12),
+                      String(app.debugDescription.prefix(3200)))
+        open.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 12))
+        row.tap()
+        row.tap()
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["Base / 2"].firstMatch.waitForExistence(timeout: 12))
+        print("PASS  Done and swipe dismissal refresh the saved update once. Reverted selections skip a scan.")
     }
 
     @MainActor
@@ -216,6 +302,8 @@ def project(root, app):
     folder = app / "UI/Main/GamesList/AddonManager"
     shutil.copyfile(folder / "ModFolderStore.swift", root / "ModFolderStore.swift")
     shutil.copyfile(folder / "ModsManagerSheet.swift", root / "ModsManagerSheet.swift")
+    shutil.copyfile(folder / "AddonFileStore.swift", root / "AddonFileStore.swift")
+    shutil.copyfile(folder / "UpdateManagerSheet.swift", root / "UpdateManagerSheet.swift")
     (root / "ManagerDemo.swift").write_text(HOST, encoding="utf-8")
     (root / "ManagerTests.swift").write_text(TESTS, encoding="utf-8")
     objects = {}
@@ -264,7 +352,8 @@ def project(root, app):
         targets.append(key)
         return key
 
-    host = target("ManagerDemo", ["ManagerDemo.swift", "ModFolderStore.swift", "ModsManagerSheet.swift"],
+    host = target("ManagerDemo", ["ManagerDemo.swift", "ModFolderStore.swift", "ModsManagerSheet.swift",
+                                  "AddonFileStore.swift", "UpdateManagerSheet.swift"],
                   "wrapper.application", "application", ".app",
                   dict(INFOPLIST_KEY_UIApplicationSceneManifest_Generation="YES",
                        INFOPLIST_KEY_UILaunchScreen_Generation="YES", INFOPLIST_KEY_UIFileSharingEnabled="YES",

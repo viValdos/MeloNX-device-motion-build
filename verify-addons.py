@@ -25,7 +25,19 @@ extension URL {
     func stopAccessingSecurityScopedResource() { scopes -= 1 }
     static var documentsDirectory: URL { sandbox }
 }
-struct Controller { func loadGames() {} }
+final class Controller {
+    private(set) var reloads = 0
+    private(set) var selected: String?
+    func loadGames() {
+        reloads += 1
+        let url = sandbox.appendingPathComponent("games/0100abcd1234e000/updates.json")
+        guard let data = try? Data(contentsOf: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String:Any] else {
+            fatalError("Library refresh happened before updates.json was readable")
+        }
+        selected = json["selected"] as? String
+    }
+}
 enum Ryujinx {
     static func getDlcNcaList(titleId: String, path: String) -> [DownloadableContentNca] {
         path.contains("Invalid") ? [] : [.init(fullPath:"0000.nca",titleId:1,enabled:true)]
@@ -35,6 +47,8 @@ enum Ryujinx {
 code+=srcText(addon/'ModFolderStore.swift')+'\n'+srcText(addon/'AddonFileStore.swift')+'\n'
 for whichSheet in ['DLC','Update']:
     text=srcText(addon/(whichSheet+'ManagerSheet.swift'))
+    if whichSheet == 'Update':
+        assert '.onAppear { beginEditing() }' in text and '.onDisappear { refreshLibraryIfNeeded() }' in text
     sheet = text[text.index('struct '+whichSheet+'ManagerSheet'):text.index('    var body:')]
     sheet += text[text.index('    private func loadData'):]
     sheet=sheet.replace('struct '+whichSheet+'ManagerSheet: View','final class '+whichSheet+'ManagerSheet')
@@ -63,7 +77,7 @@ let u=UpdateManagerSheet()
 let d=DLCManagerSheet()
 u.game=game
 d.game=game
-u.loadData()
+u.beginEditing()
 d.loadData()
 let upd=try fixture("updates/\(title)/Example.bin")
 let dlc=try fixture("dlc/\(title)/Example.bin")
@@ -90,7 +104,36 @@ check(contents(oldU)=="existing update" && u.updates.count==3 && contents(u.upda
 check(contents(oldD)=="existing dlc" && d.dlcs.count==3 && contents(d.dlcs[2].url)=="more","DLC errors keep prior data and process next item")
 check(!fm.fileExists(atPath:sandbox.appendingPathComponent("dlc/\(title)/Invalid.bin").path) && contents(invalid)=="invalid","Invalid DLC staging is discarded without touching the original")
 check(contents(source)=="one" && contents(source2)=="two", "Both selected files preserved")
+let library=u.ryujinxController
+check(library.reloads==1 && library.selected==u.updates[0].relativePath,"Only the initial auto-selected update changes library metadata")
+u.refreshLibraryIfNeeded()
+u.beginEditing()
+u.refreshLibraryIfNeeded()
+check(library.reloads==1,"Opening and closing the manager without changes avoids a scan")
+let second=u.updates[1]
+u.toggleSelection(second)
+u.toggleSelection(second)
+check(u.updates.allSatisfy{ !$0.isSelected },"Repeated taps use current state, even before a row re-renders")
+u.toggleSelection(u.updates[0])
+u.refreshLibraryIfNeeded()
+check(library.reloads==1,"Returning to the original choice avoids a scan")
+u.beginEditing()
+u.toggleSelection(second)
+check(u.updates[0].isSelected,"A stale event from an earlier list cannot deselect the current version")
+u.toggleSelection(u.updates[2])
 u.toggleSelection(u.updates[1])
+check(library.reloads==1,"Switching updates does not rescan the library on each tap")
+u.refreshLibraryIfNeeded()
+u.refreshLibraryIfNeeded()
+check(library.reloads==2 && library.selected==u.updates[1].relativePath,"Dismissal refreshes once and reads the final saved choice")
+u.beginEditing()
+u.toggleSelection(u.updates[1])
+u.refreshLibraryIfNeeded()
+check(library.reloads==3 && library.selected=="","Disabling the last update restores base metadata")
+u.beginEditing()
+u.toggleSelection(u.updates[1])
+u.refreshLibraryIfNeeded()
+check(library.reloads==4 && library.selected==u.updates[1].relativePath,"Selecting an update from the base version refreshes on dismissal")
 d.toggleDLC(d.dlcs[1])
 u.loadData()
 d.loadData()
@@ -99,6 +142,7 @@ check(d.dlcs.filter(\.isEnabled).map(\.filename)==["Example.bin","Same.bin"],"DL
 u.removeUpdates(at: IndexSet([0,2]))
 d.removeDLCs(at: IndexSet([0,2]))
 check(u.updates.count==1 && contents(u.updates[0].url)=="one", "Update batch removes the requested indexes in descending order")
+check(library.reloads==4,"Removing inactive updates avoids an unnecessary scan")
 check(d.dlcs.count==1 && contents(d.dlcs[0].url)=="one", "DLC batch removes the requested indexes in descending order")
 do {
     try u.storage!.remove(source)
@@ -112,6 +156,19 @@ do {
 } catch { check(fm.fileExists(atPath:folder.path),"Only regular files can be removed") }
 let uj=u.jsonURL!
 let dj=d.jsonURL!
+u.beginEditing()
+let beforeFailure=try Data(contentsOf:uj)
+try fm.removeItem(at:uj)
+try fm.createDirectory(at:uj,withIntermediateDirectories:false)
+u.toggleSelection(u.updates[0])
+u.refreshLibraryIfNeeded()
+check(u.issue != nil && library.reloads==4,"A failed save cannot publish an unsaved version to the library")
+try fm.removeItem(at:uj)
+try beforeFailure.write(to:uj)
+u.beginEditing()
+u.removeUpdates(at: IndexSet(integer:0))
+u.refreshLibraryIfNeeded()
+check(library.reloads==5 && library.selected=="","Removing the active update refreshes once")
 try Data("bad".utf8).write(to:uj)
 try Data("bad".utf8).write(to:dj)
 u.loadData()
@@ -119,6 +176,8 @@ d.loadData()
 u.handleFileImport(result:.success([source]))
 d.handleFileImport(result:.success([source]))
 check(u.storage==nil && u.issue != nil && contents(uj)=="bad","Damaged update index is preserved through opening and importing")
+u.refreshLibraryIfNeeded()
+check(library.reloads==5,"A corrupt update index cannot trigger a new scan")
 check(d.storage==nil && d.issue != nil && contents(dj)=="bad","Damaged DLC index is preserved through opening and importing")
 let left = try fm.contentsOfDirectory(atPath:folder.deletingLastPathComponent().path).filter{$0.hasPrefix(".import-")}
 check(left.isEmpty,"No DLC staging folders left behind")
