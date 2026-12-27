@@ -171,7 +171,13 @@ final class ManagerTests: XCTestCase {
         open.tap()
         XCTAssertTrue(row.waitForExistence(timeout: 12))
         row.tap()
-        app.navigationBars["Sample Updates"].firstMatch.swipeDown(velocity: .fast)
+        // A swipe confined to the short navigation bar can leave the sheet open.
+        // Drag well past the centre of the screen and verify dismissal separately.
+        let bar = app.navigationBars["Sample Updates"].firstMatch
+        let start = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.94))
+        start.press(forDuration: 0.10, thenDragTo: end)
+        XCTAssertTrue(done.waitForNonExistence(timeout: 12), "The gesture did not close the Updates sheet")
         XCTAssertTrue(app.staticTexts["Base / 2"].firstMatch.waitForExistence(timeout: 12),
                       String(app.debugDescription.prefix(3200)))
         open.tap()
