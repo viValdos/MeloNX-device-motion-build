@@ -1,0 +1,1329 @@
+diff --git a/src/MeloNX/MeloNX/Common/OpenInFiles.swift b/src/MeloNX/MeloNX/Common/OpenInFiles.swift
+index 72ae8c4bf9046673f694d593653df83223ec3a57..0d9fe2b1e824df07d9107195d69d7ca6f479e629 100644
+--- a/src/MeloNX/MeloNX/Common/OpenInFiles.swift
++++ b/src/MeloNX/MeloNX/Common/OpenInFiles.swift
+@@ -9,7 +9,7 @@ import UIKit
+ 
+ extension URL {
+     @discardableResult
+-    func openInFiles() -> Bool {
++    func openInFiles(completion: (@MainActor @Sendable (Bool) -> Void)? = nil) -> Bool {
+         var shared = absoluteString
+         
+         if !ProcessInfo.processInfo.isiOSAppOnMac {
+@@ -17,10 +17,11 @@ extension URL {
+         }
+         
+         guard let url = URL(string: shared), UIApplication.shared.canOpenURL(url) else {
++            completion?(false)
+             return false
+         }
+         
+-        UIApplication.shared.open(url, options: [:])
++        UIApplication.shared.open(url, options: [:], completionHandler: completion)
+         
+         return true
+     }
+diff --git a/src/MeloNX/MeloNX/Core/RyujinxController.swift b/src/MeloNX/MeloNX/Core/RyujinxController.swift
+index 6bc2a4b1a07742c08197ae8bffc00b85e692c5a5..df9735878c2cdab8175a6ca83cb8c7f54849c626 100644
+--- a/src/MeloNX/MeloNX/Core/RyujinxController.swift
++++ b/src/MeloNX/MeloNX/Core/RyujinxController.swift
+@@ -39,14 +39,6 @@ extension URL {
+         documentsDirectory.appendingPathComponent("system")
+     }
+     
+-    static var modsFolderURL: URL {
+-        documentsDirectory.appendingPathComponent("mods")
+-    }
+-    
+-    static func modFolderURL(for game: GameInfo) -> URL {
+-        modsFolderURL.appendingPathComponent("contents").appendingPathComponent(game.titleId)
+-    }
+-    
+     static var logsFolderURL: URL {
+         documentsDirectory.appendingPathComponent("logs")
+     }
+@@ -56,7 +48,6 @@ extension URL {
+     }
+     
+     static func cacheFolderURL(for game: GameInfo) -> URL {
+-        let fileManager = FileManager.default
+         let gamesFolder = documentsDirectory.appendingPathComponent("games")
+         
+         return gamesFolder.appendingPathComponent(game.titleId).appendingPathComponent("cache")
+diff --git a/src/MeloNX/MeloNX/Core/Zip.swift b/src/MeloNX/MeloNX/Core/Zip.swift
+index c5d87c14a6d8e3111a54e3665b4c84ecc03547ff..8081b63feabcf44b62e0ab9acc2fbfc23424dbe3 100644
+--- a/src/MeloNX/MeloNX/Core/Zip.swift
++++ b/src/MeloNX/MeloNX/Core/Zip.swift
+@@ -8,22 +8,22 @@
+ import Foundation
+ 
+ @_silgen_name("zip_extract")
+-private func c_zip_extract(
++private nonisolated func c_zip_extract(
+     _ zipPath: UnsafePointer<CChar>?,
+     _ destPath: UnsafePointer<CChar>?,
+     _ overwrite: Int32
+ ) -> Int32
+ 
+ @_silgen_name("zip_entry_count")
+-private func c_zip_entry_count(_ zipPath: UnsafePointer<CChar>?) -> Int32
++private nonisolated func c_zip_entry_count(_ zipPath: UnsafePointer<CChar>?) -> Int32
+ 
+ @_silgen_name("zip_get_last_error")
+-private func c_zip_get_last_error() -> UnsafePointer<CChar>?
++private nonisolated func c_zip_get_last_error() -> UnsafePointer<CChar>?
+ 
+ @_silgen_name("zip_free_string")
+-private func c_zip_free_string(_ ptr: UnsafePointer<CChar>?)
++private nonisolated func c_zip_free_string(_ ptr: UnsafePointer<CChar>?)
+ 
+-public enum ZipError: Error, CustomStringConvertible {
++public nonisolated enum ZipError: Error, CustomStringConvertible {
+     case fileNotFound(String)
+     case zipSlip(String)
+     case failure(String)
+@@ -36,7 +36,7 @@ public enum ZipError: Error, CustomStringConvertible {
+     }
+ }
+ 
+-public enum Zip {
++public nonisolated enum Zip {
+     public static func extract(zipPath: String, destination: String, overwrite: Bool = true) throws {
+         let result = zipPath.withCString { zipPtr in
+             destination.withCString { destPtr in
+diff --git a/src/MeloNX/MeloNX/Info.plist b/src/MeloNX/MeloNX/Info.plist
+index 5272ad6b897de3bc4a36f4a9d7720276f8eb4a6c..7563018d3e0e742ce7e284fd7889bf957aaeb69a 100644
+--- a/src/MeloNX/MeloNX/Info.plist
++++ b/src/MeloNX/MeloNX/Info.plist
+@@ -39,7 +39,10 @@
+ 	<key>LSApplicationQueriesSchemes</key>
+ 	<array>
+ 		<string>fileimporterhelper</string>
++		<string>shareddocuments</string>
+ 	</array>
++	<key>NSMotionUsageDescription</key>
++	<string>MeloNX uses your device’s motion for tilt and gyro controls while a game is running.</string>
+ 	<key>LSSupportsGameMode</key>
+ 	<true/>
+ 	<key>UIApplicationSceneManifest</key>
+diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ba7ebaf9ef7e96cb46e844effe10eda7424d59d
+--- /dev/null
++++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift
+@@ -0,0 +1,475 @@
++//
++//  ModFolderStore.swift
++//  MeloNX
++//
++
++import Foundation
++
++// Keep the directory and JSON rules separate from the picker and its access scope.
++nonisolated struct ModFolderStore: Sendable {
++    struct Row: Identifiable, Sendable {
++        enum Kind: Sendable { case named, patch, payload, other }
++        let url: URL
++        let kind: Kind
++        let name: String
++        let enabled: Bool?
++        let detail: String
++        var id: String { url.path }
++        var canMove: Bool { kind == .named && enabled != nil }
++    }
++
++    struct Problem: LocalizedError {
++        let text: String
++        var errorDescription: String? { text }
++        init(_ text: String) { self.text = text }
++    }
++
++    let documents: URL
++    let titleID: String
++    private var fm: FileManager { .default }
++
++    static func nativeTitleID(_ titleID: String) throws -> String {
++        // GameInfo.GetGameInformation formats SaveDataOwnerId as decimal when
++        // PresenceGroupId is absent. ModLoader always uses a 16-digit hex ID.
++        // Never reinterpret a valid 16-digit ID, even if it is all numbers.
++        if (17...20).contains(titleID.utf8.count), let decimal = UInt64(titleID),
++           String(decimal) == titleID {
++            return String(format: "%016llx", decimal)
++        }
++        guard titleID.utf8.count == 16, titleID.allSatisfy(\.isHexDigit),
++              let value = UInt64(titleID, radix: 16), value != 0 else {
++            throw Problem("This game has no valid 16-digit title ID. Check Game Info before adding mods.")
++        }
++        return titleID.lowercased()
++    }
++
++    private func children(_ directory: URL) throws -> [URL] {
++        do {
++            return try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
++                                              options: .skipsHiddenFiles)
++        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++            return []
++        }
++    }
++
++    private func isDirectory(_ url: URL) throws -> Bool {
++        let info = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
++        return info.isDirectory == true && info.isSymbolicLink != true
++    }
++
++    private func isPatch(_ url: URL) throws -> Bool {
++        guard ["pchtxt", "ips"].contains(url.pathExtension.lowercased()) else { return false }
++        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
++        return info.isRegularFile == true && info.isSymbolicLink != true
++    }
++
++    // ModLoader.FindApplicationDir ignores case. Reuse the spelling on disk,
++    // including the contents component, and never merge two installations.
++    static func match(_ name: String, in entries: [URL]) throws -> URL? {
++        let matches = entries.filter { $0.lastPathComponent.caseInsensitiveCompare(name) == .orderedSame }
++        guard matches.count < 2 else {
++            throw Problem("Multiple folders match \(name). Back them up and resolve the capitalization in Files.")
++        }
++        return matches.first
++    }
++
++    private func folder(_ name: String, under parent: URL) throws -> URL {
++        if let match = try Self.match(name, in: children(parent)) {
++            guard try isDirectory(match) else { throw Problem("\(name) is not a regular folder.") }
++            return match
++        }
++        return parent.appendingPathComponent(name, isDirectory: true)
++    }
++
++    func directory() throws -> URL {
++        let id = try Self.nativeTitleID(titleID)
++        let root = documents.appendingPathComponent("mods", isDirectory: true)
++        if fm.fileExists(atPath: root.path), try !isDirectory(root) {
++            throw Problem("The mods location is not a regular folder.")
++        }
++        return try folder(id, under: folder("contents", under: root))
++    }
++
++    private func hasPayload(_ folder: URL) throws -> Bool {
++        try children(folder).contains { url in
++            guard ["romfs", "exefs"].contains(url.lastPathComponent.lowercased()) else { return false }
++            return try isDirectory(url)
++        }
++    }
++
++    // Ryujinx.Common.JsonHelper writes lower-case keys. Preserve unrelated entries.
++    private func metadataURL() throws -> URL {
++        try documents.appendingPathComponent("games").appendingPathComponent(Self.nativeTitleID(titleID))
++            .appendingPathComponent("mods.json")
++    }
++
++    private typealias Object = [String: Any]
++    private struct NativeMetadata: Decodable {
++        struct Entry: Decodable { let path: String, enabled: Bool }
++        let mods: [Entry]
++    }
++
++    private func metadata() throws -> (Object, [Object]) {
++        let url = try metadataURL()
++        let data: Data
++        do {
++            data = try Data(contentsOf: url)
++        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++            return ([:], [])
++        }
++        // NSNumber(0/1) can bridge to Bool even though System.Text.Json rejects it.
++        guard (try? JSONDecoder().decode(NativeMetadata.self, from: data)) != nil,
++              let json = try JSONSerialization.jsonObject(with: data) as? Object,
++              let mods = json["mods"] as? [Object] else {
++            throw Problem("Could not read games/\(url.deletingLastPathComponent().lastPathComponent)/mods.json. The file was left unchanged.")
++        }
++        return (json, mods)
++    }
++
++    // Files can return /private/var/... even if the app opened /var/..., and
++    // the whole container can move. Build the key from the known mod layout.
++    // A row is either a child of the title directory or a child of its ExeFS.
++    static func portablePath(for url: URL) -> String? {
++        let parts = url.pathComponents
++        let loose = url.deletingLastPathComponent().lastPathComponent.lowercased() == "exefs"
++        let tail = Array(parts.suffix(loose ? 5 : 4))
++        guard tail.count == (loose ? 5 : 4), tail[0] == "mods", tail[1].lowercased() == "contents",
++              tail[2].utf8.count == 16, tail[2].allSatisfy(\.isHexDigit) else { return nil }
++        return "./" + tail.joined(separator: "/")
++    }
++
++    private func paths(for url: URL) -> [String] {
++        // Also keep absolute paths readable by older loaders, including both
++        // iOS /var spellings.
++        let path = url.path
++        var keys: [String] = []
++        if let portable = Self.portablePath(for: url) { keys.append(portable) }
++        keys.append(path)
++        if path.hasPrefix("/var/") { keys.append("/private" + path) }
++        if path.hasPrefix("/private/var/") { keys.append(String(path.dropFirst(8))) }
++        return keys
++    }
++
++    func list() throws -> (rows: [Row], directory: URL, items: Int?, warning: String?) {
++        let directory = try directory()
++        let entries = try children(directory)
++        let itemCount = fm.fileExists(atPath: directory.path) ? entries.count : nil
++        let records: [Object]
++        let warning: String?
++        do {
++            records = try metadata().1
++            warning = nil
++        } catch {
++            records = []
++            warning = "Mod switches unavailable. \(error.localizedDescription)"
++        }
++
++        var warnings = [warning].compactMap { $0 }
++        var rows: [Row] = []
++        // Index once per scan. Keep the loader's first matching entry even
++        // when a legacy absolute path and a portable path refer to one mod.
++        var firstIndex: [String: Int] = [:]
++        for (index, record) in records.enumerated() {
++            if let path = record["path"] as? String, firstIndex[path] == nil { firstIndex[path] = index }
++        }
++        func record(_ url: URL) -> Object? {
++            guard !firstIndex.isEmpty else { return nil }
++            guard let index = paths(for: url).compactMap({ firstIndex[$0] }).min() else { return nil }
++            return records[index]
++        }
++        func append(_ url: URL, as kind: Row.Kind, detail: String, editable: Bool = true) {
++            let saved = record(url)
++            let label = (saved?["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            let enabled = editable && warning == nil ? (saved?["enabled"] as? Bool ?? true) : nil
++            let name = label.isEmpty ? url.lastPathComponent : label
++            rows.append(Row(url: url, kind: kind, name: name, enabled: enabled, detail: detail))
++        }
++        for url in entries {
++            do {
++                let folder = try isDirectory(url)
++                guard folder || ["romfs.bin", "exefs.nsp"].contains(url.lastPathComponent) else { continue }
++                let key = url.lastPathComponent.lowercased()
++                if folder && key == "exefs" {
++                    let contents = try children(url)
++                    let files = try contents.filter { try isPatch($0) }
++                    let parentOff = record(url)?["enabled"] as? Bool == false
++                    if files.isEmpty || parentOff {
++                        append(url, as: .payload, detail: "Direct ExeFS folder")
++                    }
++                    for file in files {
++                        append(file, as: .patch,
++                               detail: parentOff ? "Enable the ExeFS folder first" : "\(url.lastPathComponent)/\(file.lastPathComponent)",
++                               editable: !parentOff)
++                    }
++                } else if folder && key == "romfs" {
++                    append(url, as: .payload, detail: "Direct RomFS folder")
++                } else if folder, key != "cheats", try hasPayload(url) {
++                    append(url, as: .named, detail: url.lastPathComponent)
++                } else {
++                    append(url, as: .other, detail: "Manage in Files", editable: false)
++                }
++            } catch {
++                // A failed read of one folder must not hide all the others.
++                warnings.append("\(url.lastPathComponent) — \(error.localizedDescription)")
++                append(url, as: .other, detail: "Unable to inspect this item", editable: false)
++            }
++        }
++        return (rows.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending },
++                directory, itemCount, warnings.isEmpty ? nil : warnings.joined(separator: "\n"))
++    }
++
++    func setEnabled(_ enabled: Bool, for row: Row) throws {
++        try update(row, enabled: enabled, name: nil)
++    }
++
++    func setName(_ name: String, for row: Row) throws {
++        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !label.isEmpty, label.count <= 120, !label.contains(where: \.isNewline) else {
++            throw Problem("Use a name between 1 and 120 characters on one line.")
++        }
++        try update(row, enabled: nil, name: label)
++    }
++
++    private func update(_ row: Row, enabled: Bool?, name: String?) throws {
++        guard row.enabled != nil, let fresh = try list().rows.first(where: { $0.id == row.id && $0.kind == row.kind }),
++              let current = fresh.enabled else {
++            throw Problem("The mod changed. Refresh and try again.")
++        }
++        var (json, records) = try metadata()
++        let paths = paths(for: fresh.url)
++        guard paths.first?.hasPrefix("./") == true else {
++            throw Problem("Could not identify the mod inside this title folder. Refresh and try again.")
++        }
++        records.removeAll { paths.contains($0["path"] as? String ?? "") }
++        for path in paths {
++            records.append(["name": name ?? fresh.name, "path": path, "enabled": enabled ?? current])
++        }
++        json["mods"] = records
++        let url = try metadataURL()
++        let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
++        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
++        try data.write(to: url, options: .atomic)
++    }
++
++    func install(from source: URL, name: String,
++                 copyFolder: (URL, URL) throws -> Void = FileManager.default.copyItem(at:to:)) throws {
++        let destination = try directory()
++        guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.contains("\\"),
++              !["romfs", "exefs", "cheats"].contains(name.lowercased()),
++              try isDirectory(source), try hasPayload(source) else {
++            throw Problem("Select the named folder containing romfs or exefs.")
++        }
++
++        let target = destination.appendingPathComponent(name, isDirectory: true)
++        let src = source.resolvingSymlinksInPath().standardizedFileURL.pathComponents
++        let dst = target.resolvingSymlinksInPath().standardizedFileURL.pathComponents
++        guard !src.starts(with: dst), !dst.starts(with: src) else {
++            throw Problem("This selection overlaps the installed folder. Use refresh for mods already in Files.")
++        }
++        guard try !children(destination).contains(where: { $0.lastPathComponent.caseInsensitiveCompare(name) == .orderedSame }) else {
++            throw Problem("A folder named \(name) is already installed. No files were replaced.")
++        }
++
++        // Copy outside the loader's search tree, then publish by a same-volume move.
++        let stage = documents.appendingPathComponent(".mod-import-\(UUID().uuidString)", isDirectory: true)
++        guard !stage.resolvingSymlinksInPath().standardizedFileURL.pathComponents.starts(with: src) else {
++            throw Problem("Select an individual mod folder.")
++        }
++        try fm.createDirectory(at: documents, withIntermediateDirectories: true)
++        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
++        defer { try? fm.removeItem(at: stage) }
++        let copy = stage.appendingPathComponent(name, isDirectory: true)
++        try copyFolder(source, copy)
++        guard try hasPayload(copy) else { throw Problem("The copied folder has no romfs or exefs.") }
++        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
++        try fm.moveItem(at: copy, to: target)
++    }
++
++    func installPatchFile(_ source: URL) throws -> String {
++        guard source.isFileURL, try isPatch(source) else {
++            throw Problem("Choose a .pchtxt or .ips file.")
++        }
++        return try importPatch(source)
++    }
++
++    private func importDirectory(_ folder: URL, fallback name: String) throws -> String {
++        try validateTitle(folder.lastPathComponent)
++        try validateTitle(name)
++        let items = try children(folder).filter { $0.lastPathComponent != "__MACOSX" }
++        if try hasPayload(folder) {
++            if items.count == 1, let exefs = items.first, exefs.lastPathComponent.lowercased() == "exefs" {
++                let patches = try children(exefs)
++                if patches.count == 1, let patch = patches.first, try isPatch(patch),
++                   let existing = try identicalLoosePatch(patch) {
++                    // Selecting the original folder after a manual copy should
++                    // recover its name, not activate a second identical patch.
++                    if existing.name == existing.url.lastPathComponent, existing.enabled != nil,
++                       !name.hasPrefix("."), name.count <= 120 {
++                        try setName(name, for: existing)
++                        return "Already installed. Display name set to \(name)."
++                    }
++                    return "Already installed as \(existing.name). No files were replaced."
++                }
++            }
++            try install(from: folder, name: name)
++            return "Installed \(name)."
++        }
++        if items.count == 1, let file = items.first, try isPatch(file) {
++            return try importPatch(file)
++        }
++        throw Problem("The mod has no supported payload.")
++    }
++
++    private func validateTitle(_ name: String) throws {
++        if name.utf8.count == 16 && name.allSatisfy(\.isHexDigit),
++           name.lowercased() != (try Self.nativeTitleID(titleID)) {
++            throw Problem("That folder belongs to a different title ID.")
++        }
++    }
++
++    private func identicalLoosePatch(_ source: URL) throws -> Row? {
++        try list().rows.first { row in
++            row.kind == .patch && row.url.lastPathComponent == source.lastPathComponent &&
++                fm.contentsEqual(atPath: row.url.path, andPath: source.path)
++        }
++    }
++
++    private func importPatch(_ file: URL) throws -> String {
++        if let existing = try identicalLoosePatch(file) {
++            return "Already installed as \(existing.name). No files were replaced."
++        }
++        let name = file.lastPathComponent
++        let target = try folder("exefs", under: directory())
++        guard !name.hasPrefix("."), try Self.match(name, in: children(target)) == nil else {
++            throw Problem("A different \(name) is already in exefs. Import the named mod folder or ZIP to keep them separate.")
++        }
++        let stage = documents.appendingPathComponent(".mod-import-\(UUID().uuidString)", isDirectory: true)
++        try fm.createDirectory(at: documents, withIntermediateDirectories: true)
++        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
++        defer { try? fm.removeItem(at: stage) }
++        let copy = stage.appendingPathComponent(name)
++        try fm.copyItem(at: file, to: copy)
++        try fm.createDirectory(at: target, withIntermediateDirectories: true)
++        try fm.moveItem(at: copy, to: target.appendingPathComponent(name))
++        return "Installed \(name). Use the pencil to set a display name."
++    }
++
++    func moveOut(_ row: Row) throws {
++        guard row.canMove, try row.url.deletingLastPathComponent().path == directory().path,
++              try isDirectory(row.url) else { throw Problem("Refresh the list before removing this mod.") }
++        let backup = documents.appendingPathComponent("Removed Mods").appendingPathComponent(UUID().uuidString)
++        try fm.createDirectory(at: backup, withIntermediateDirectories: true)
++        try fm.moveItem(at: row.url, to: backup.appendingPathComponent(row.url.lastPathComponent, isDirectory: true))
++    }
++}
++
++// ZIP contents and pasted items may contain more than one mod. Keep temporary
++// representations alive through installation or cancellation.
++nonisolated extension ModFolderStore {
++    struct Choice: Identifiable, Sendable {
++        let url: URL
++        let name: String
++        let origin: String
++        var id: URL { url }
++    }
++
++    struct Selection: Sendable {
++        let rows: [Choice]
++        private(set) var selected: Set<URL> = []
++        var checked: [Choice] { rows.filter { selected.contains($0.id) } }
++        var allSelected: Bool { !rows.isEmpty && selected.count == rows.count }
++
++        mutating func set(_ choice: Choice, selected value: Bool) {
++            if value { selected.insert(choice.id) }
++            else { selected.remove(choice.id) }
++        }
++
++        mutating func toggleAll() {
++            selected = allSelected ? [] : Set(rows.map(\.id))
++        }
++    }
++
++    // A single named mod, a containing folder, or a ZIP can offer several
++    // choices. Keep the outer display name when iOS hands back a temporary URL.
++    func offeredFolders(_ source: URL, suggestedName: String? = nil, origin: String) throws -> [Choice] {
++        guard source.isFileURL, try isDirectory(source) else {
++            throw Problem("Copy the mod containing exefs or romfs, or use Import ZIP or Add Patch File.")
++        }
++        let fallback = suggestedName.flatMap { $0.isEmpty ? nil : $0 } ?? source.lastPathComponent
++        try validateTitle(fallback)
++        var folder = source
++        var name = fallback
++        for _ in 0..<8 {
++            try validateTitle(folder.lastPathComponent)
++            if try hasPayload(folder) {
++                return [Choice(url: folder, name: name, origin: origin)]
++            }
++            let items = try children(folder).filter { $0.lastPathComponent != "__MACOSX" }
++            if items.count == 1, let file = items.first, try isPatch(file) {
++                return [Choice(url: folder, name: name, origin: origin)]
++            }
++            let dirs = try items.filter { try isDirectory($0) }
++            if dirs.count == 1, let next = dirs.first {
++                folder = next
++                name = next.lastPathComponent
++                if name.utf8.count == 16 && name.allSatisfy(\.isHexDigit) { name = fallback }
++                continue
++            }
++            var matches: [Choice] = []
++            for child in dirs {
++                let label = child.lastPathComponent
++                guard (try? validateTitle(label)) != nil, try hasPayload(child) else { continue }
++                matches.append(Choice(url: child, name: label, origin: origin))
++            }
++            if !matches.isEmpty {
++                return matches.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
++            }
++            break
++        }
++        throw Problem("No mods found. Use a ZIP or paste a mod containing exefs or romfs.")
++    }
++
++    func installChoices(_ choices: [Choice]) -> (messages: [String], failed: Bool) {
++        var messages: [String] = []
++        var failed = false
++        for choice in choices {
++            do {
++                guard try isDirectory(choice.url) else { throw Problem("The folder is no longer available.") }
++                messages.append(try importDirectory(choice.url, fallback: choice.name))
++            } catch {
++                messages.append("\(choice.name) — \(error.localizedDescription)")
++                failed = true
++            }
++        }
++        return (messages, failed)
++    }
++}
++
++nonisolated final class ModFolderStaging: Sendable {
++    let root = FileManager.default.temporaryDirectory.appendingPathComponent("MeloNX-Mods-\(UUID().uuidString)", isDirectory: true)
++
++    deinit { try? FileManager.default.removeItem(at: root) }
++
++    func copy(_ source: URL, suggestedName: String?, origin: String, store: ModFolderStore) throws -> [ModFolderStore.Choice] {
++        let offered = try store.offeredFolders(source, suggestedName: suggestedName, origin: origin)
++        let fm = FileManager.default
++        try fm.createDirectory(at: root, withIntermediateDirectories: true)
++        return try offered.map { choice in
++            let snapshot = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
++            let src = choice.url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
++            guard !snapshot.resolvingSymlinksInPath().standardizedFileURL.pathComponents.starts(with: src) else {
++                throw ModFolderStore.Problem("Select a mod folder outside the staging location.")
++            }
++            try fm.copyItem(at: choice.url, to: snapshot)
++            return ModFolderStore.Choice(url: snapshot, name: choice.name, origin: origin)
++        }
++    }
++
++    func unpack(_ source: URL, store: ModFolderStore, extract: (URL, URL) throws -> Void) throws -> [ModFolderStore.Choice] {
++        let archive = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
++        try extract(source, archive)
++        return try store.offeredFolders(archive, suggestedName: source.deletingPathExtension().lastPathComponent,
++                                        origin: source.lastPathComponent)
++    }
++}
+diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
+index 29aa2b3553dc23c14f5334bdef7db53259050536..59c2a5c5992816952eeb9c07626f9be88f5b311a 100644
+--- a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
++++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
+@@ -7,305 +7,492 @@
+ 
+ import SwiftUI
+ import UniformTypeIdentifiers
++import UIKit
+ import Combine
+ 
+-struct Mod: Codable {
+-    var name: String
+-    var path: String
+-    var enabled: Bool
+-
+-    enum CodingKeys: String, CodingKey {
+-        case name = "Name"
+-        case path = "Path"
+-        case enabled = "Enabled"
++private enum ModPickerMode: String, Identifiable {
++    case archive, patches
++    var id: String { rawValue }
++    var multiple: Bool { self == .patches }
++    var types: [UTType] {
++        switch self {
++        case .archive: return [.zip]
++        case .patches: return [.item] // Files may have no registered type for .pchtxt.
++        }
+     }
+ }
+ 
+-struct ModMetadata: Codable {
+-    var mods: [Mod]
++// The system picker is reserved for ZIP archives and individual patch files.
++private struct ModDocumentPicker: UIViewControllerRepresentable {
++    let mode: ModPickerMode
++    let finish: ([URL]?) -> Void
+ 
+-    enum CodingKeys: String, CodingKey {
+-        case mods = "Mods"
++    func makeCoordinator() -> Coordinator { Coordinator(finish) }
++    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
++        let picker = UIDocumentPickerViewController(forOpeningContentTypes: mode.types, asCopy: true)
++        picker.allowsMultipleSelection = mode.multiple
++        picker.delegate = context.coordinator
++        return picker
+     }
++    func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {}
+ 
+-    init(mods: [Mod] = []) {
+-        self.mods = mods
++    final class Coordinator: NSObject, UIDocumentPickerDelegate {
++        private var finish: (([URL]?) -> Void)?
++        init(_ finish: @escaping ([URL]?) -> Void) { self.finish = finish }
++        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
++            finish?(urls)
++            finish = nil
++        }
++        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
++            finish?(nil)
++            finish = nil
++        }
+     }
+ }
+ 
+ struct ModsManagerSheet: View {
+-    @State private var mods: [ModItem] = []
+-    var game: GameInfo?
+-    @State private var modsURL: URL? = nil
+-    @Environment(\.dismiss) var dismiss
+-    
+-    class ModItem: Identifiable, ObservableObject {
+-        let id = UUID()
+-        let url: URL
+-        let filename: String
+-        let path: String
+-        @Published var enabled: Bool
+-        
+-        init(url: URL, filename: String, path: String, enabled: Bool = true) {
+-            self.url = url
+-            self.filename = filename
+-            self.path = path
+-            self.enabled = enabled
+-        }
++    let game: GameInfo
++    @Environment(\.dismiss) private var dismiss
++    @State private var mods: [ModFolderStore.Row] = []
++    @State private var folderPath = ""
++    @State private var scanSummary = ""
++    @State private var problem: String?
++    @State private var progress: String?
++    @State private var resultText: String?
++    @State private var importFailed = false
++    @State private var picker: ModPickerMode?
++    @State private var pendingMods: ModImportReader.Batch?
++    @State private var selection = ModFolderStore.Selection(rows: [])
++    @State private var pendingPicker = false
++    @State private var naming: ModFolderStore.Row?
++    @State private var newName = ""
++    @State private var removing: ModFolderStore.Row?
++
++    private var busy: Bool { progress != nil }
++    private var store: ModFolderStore {
++        ModFolderStore(documents: .documentsDirectory, titleID: game.titleId)
+     }
+-    
++
+     var body: some View {
+         NavigationStack {
+             List {
+-                Section {
+-                    Text("Please note that mods currently have limited support and may not work or behave correctly.")
+-                        .foregroundStyle(.red)
+-                        .font(.caption.bold())
+-                }
+-                
+-                Section {
+-                    if mods.isEmpty {
+-                        emptyStateView
+-                    } else {
+-                        ForEach(mods) { update in
+-                            updateRow(update)
++                if let batch = pendingMods {
++                    Section {
++                        ForEach(selection.rows) { mod in
++                            Toggle(isOn: Binding(get: { selection.selected.contains(mod.id) }, set: { chosen in
++                                selection.set(mod, selected: chosen)
++                            })) {
++                                VStack(alignment: .leading) {
++                                    Text(mod.name)
++                                    Text(mod.origin).font(.caption).foregroundStyle(.secondary)
++                                }
++                            }.accessibilityIdentifier("mod-choice-" + mod.name)
++                        }
++                    } header: {
++                        Button(selection.allSelected ? "Clear All" : "Select All") { selection.toggleAll() }
++                            .accessibilityIdentifier("mod-select-all")
++                    } footer: {
++                        Text("Choose the mods to install. Leave conflicting versions off.")
++                    }
++                    if !batch.errors.isEmpty {
++                        Section { Text(batch.errors.joined(separator: "\n")).foregroundStyle(.orange) }
++                    }
++                } else {
++                    if let progress {
++                        Section { ProgressView(progress) }
++                    }
++                    if let resultText {
++                        Section {
++                            Label(resultText, systemImage: importFailed ? "exclamationmark.triangle" : "checkmark.circle")
++                                .font(.subheadline)
++                                .foregroundStyle(importFailed ? Color.orange : Color.primary)
++                            if importFailed {
++                                Button("Import ZIP") { choose(.archive) }.disabled(busy)
++                                Button("Add Patch File (.pchtxt or .ips)") { choose(.patches) }.disabled(busy)
++                            }
++                        }
++                    }
++                    if let problem {
++                        Section { Text(problem).foregroundStyle(.red) }
++                    }
++                    Section {
++                        if mods.isEmpty && problem == nil && !busy {
++                            Text("No Mods Found").foregroundStyle(.secondary)
+                         }
+-                        .onDelete(perform: removeUpdates)
++                        ForEach(mods) { row in modRow(row) }
++                    } footer: {
++                        Text("Restart the game after changing mods. Use the pencil to set a display name.")
+                     }
++                    Section("Add a mod") {
++                        Button { choose(.archive) } label: { Label("Import ZIP", systemImage: "doc.zipper") }
++                        Button { choose(.patches) } label: { Label("Add Patch File (.pchtxt or .ips)", systemImage: "doc.badge.plus") }
++                        if #available(iOS 16, *) {
++                            HStack {
++                                Text("Copied a folder in Files?").font(.footnote)
++                                Spacer()
++                                PasteButton(supportedContentTypes: [.folder, .fileURL]) { items in paste(items) }
++                                    .accessibilityIdentifier("mod-paste")
++                            }
++                        }
++                    }
++                    .disabled(busy)
++                    Section("Location") {
++                        if !folderPath.isEmpty {
++                            Text(folderPath).font(.footnote.monospaced()).textSelection(.enabled)
++                            Text(scanSummary).foregroundStyle(.secondary)
++                            Button("Show in Files", action: openFolder).disabled(busy)
++                        }
++                    }
++                    .font(.footnote)
+                 }
+             }
+-            .navigationTitle("\(game?.titleName ?? "Game") Mods")
++            .navigationTitle(pendingMods == nil ? "\(game.titleName) Mods" : "Choose Mods")
+             .navigationBarTitleDisplayMode(.inline)
+             .toolbar {
++                // iOS 15 supports conditional views inside a toolbar item.
++                // Keep the items themselves stable when switching to a pack.
+                 ToolbarItem(placement: .navigationBarLeading) {
+-                    Button("Done") {
+-                        dismiss()
++                    if pendingMods != nil {
++                        Button("Cancel", action: cancelPack)
++                    } else {
++                        Button("Done") { dismiss() }.disabled(busy)
+                     }
+                 }
+-                
+-                ToolbarItem(placement: .navigationBarTrailing) {
+-                    Button {
+-                        FileImporterManager.shared.importFiles(types: [.folder], allowMultiple: true, completion: handleFileImport)
+-                    } label: {
+-                        Label("Add Mod", systemImage: "plus")
++                ToolbarItemGroup(placement: .navigationBarTrailing) {
++                    if pendingMods != nil {
++                        Button("Add (\(selection.selected.count))", action: addSelected)
++                            .accessibilityIdentifier("mod-add-selected")
++                            .disabled(selection.selected.isEmpty)
++                    } else {
++                        Button(action: reload) { Label("Refresh", systemImage: "arrow.clockwise") }.disabled(busy)
++                        Menu {
++                            Button("Import ZIP") { choose(.archive) }
++                            Button("Add Patch File (.pchtxt or .ips)") { choose(.patches) }
++                        } label: {
++                            Label("Add Mod", systemImage: "plus")
++                        }
++                        .accessibilityIdentifier("mod-add-menu")
++                        .disabled(busy)
+                     }
+                 }
+             }
+-            .onAppear {
+-                loadData()
++            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
++                if !busy && picker == nil && naming == nil && pendingMods == nil { reload() }
++            }
++            .refreshable { if pendingMods == nil { reload() } }
++            .sheet(item: $picker, onDismiss: pickerClosed) { mode in
++                ModDocumentPicker(mode: mode) { picked($0, archive: mode == .archive) }
++            }
++            .sheet(item: $naming) { row in nameEditor(row) }
++            .alert(item: $removing) { row in
++                Alert(title: Text("Remove \(row.name)?"),
++                      message: Text("The folder will move to Removed Mods in Files. You can move it back later."),
++                      primaryButton: .destructive(Text("Move Out")) {
++                          do {
++                              try store.moveOut(row)
++                              resultText = nil
++                              reload()
++                          } catch { problem = error.localizedDescription }
++                      }, secondaryButton: .cancel())
+             }
+         }
++        .task(id: game.titleId) { reload() }
++        .interactiveDismissDisabled(busy)
+     }
+-    
+-    private var emptyStateView: some View {
+-        Group {
+-            if #available(iOS 17, *) {
+-                ContentUnavailableView(
+-                    "No Mods Found",
+-                    systemImage: "arrow.down.circle",
+-                    description: Text("Tap the + button to add game mods.")
+-                )
+-            } else {
+-                VStack(spacing: 20) {
+-                    Spacer()
+-                    
+-                    Image(systemName: "arrow.down.circle")
+-                        .font(.system(size: 64))
+-                        .foregroundColor(.secondary)
+-                    
+-                    Text("No Mods Found")
+-                        .font(.title2)
+-                        .fontWeight(.semibold)
+-                    
+-                    Text("Tap the + button to add game mods.")
+-                        .font(.subheadline)
+-                        .foregroundColor(.secondary)
+-                        .multilineTextAlignment(.center)
+-                        .padding(.horizontal)
+-                    
+-                    Spacer()
++
++    private func nameEditor(_ row: ModFolderStore.Row) -> some View {
++        NavigationStack {
++            Form {
++                Section {
++                    TextField("Mod name", text: $newName)
++                    Text(row.detail).font(.caption).foregroundStyle(.secondary)
++                } footer: { Text("Only the name in this list changes. The original files stay in place.") }
++            }
++            .navigationTitle("Display Name")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { naming = nil } }
++                ToolbarItem(placement: .confirmationAction) {
++                    Button("Save") {
++                        naming = nil
++                        do {
++                            try store.setName(newName, for: row)
++                            resultText = nil
++                            reload()
++                        } catch { problem = error.localizedDescription }
++                    }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newName.count > 120)
+                 }
+-                .frame(maxWidth: .infinity)
+-                .listRowInsets(EdgeInsets())
+             }
+         }
+     }
+-    
+-    
+-    private func updateRow(_ update: ModItem) -> some View {
+-        HStack {
+-            Button {
+-                AppAlerts.showAlert(title: "Delete", message: "Would you like to delete \(update.filename)?", actions: [
+-                    (title: "Cancel", style: .cancel, handler: nil),
+-                    (title: "Delete", style: .destructive, handler: {
+-                        if let index = mods.firstIndex(where: { $0.path == update.path }) {
+-                            removeUpdate(at: IndexSet(integer: index))
++
++    @ViewBuilder
++    private func modRow(_ row: ModFolderStore.Row) -> some View {
++        if let enabled = row.enabled {
++            HStack {
++                Button {
++                    newName = row.name
++                    naming = row
++                } label: {
++                    Image(systemName: "pencil").frame(minWidth: 30, minHeight: 40)
++                }
++                .buttonStyle(.borderless)
++                .accessibilityLabel("Name \(row.name)")
++                .accessibilityIdentifier("mod-name-" + row.url.lastPathComponent)
++                Toggle(isOn: Binding(get: { enabled }, set: { value in
++                    do {
++                        try store.setEnabled(value, for: row)
++                        resultText = nil
++                        reload()
++                    } catch {
++                        reload()
++                        problem = error.localizedDescription
++                    }
++                })) {
++                    VStack(alignment: .leading) {
++                        Text(row.name)
++                        if row.name != row.detail {
++                            Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                         }
+-                    })
+-                ])
+-            } label: {
+-                HStack {
+-                    Text(update.filename)
+-                        .foregroundColor(.primary)
+-                    Spacer()
++                    }
+                 }
+-                .contentShape(Rectangle())
++                .accessibilityIdentifier("mod-switch-" + row.url.lastPathComponent)
+             }
+-            .buttonStyle(.plain)
+-            
+-            Toggle("", isOn: Binding(
+-                get: { update.enabled },
+-                set: { newValue in
+-                    update.enabled = newValue
+-                    saveModMetadata()
+-                }
+-            ))
+-            .labelsHidden()
+-        }
+-        .contextMenu {
+-            Button(role: .destructive) {
+-                if let index = mods.firstIndex(where: { $0.path == update.path }) {
+-                    removeUpdate(at: IndexSet(integer: index))
++            .disabled(busy)
++            .swipeActions(allowsFullSwipe: false) {
++                if !busy && row.canMove {
++                    Button(role: .destructive) { removing = row } label: {
++                        Label("Remove", systemImage: "folder.badge.minus")
++                    }
+                 }
+-            } label: {
+-                Label("Delete", systemImage: "trash")
+             }
+-        }
+-        .swipeActions(edge: .trailing) {
+-            Button(role: .destructive) {
+-                if let index = mods.firstIndex(where: { $0.path == update.path }) {
+-                    removeUpdate(at: IndexSet(integer: index))
+-                }
+-            } label: {
+-                Label("Delete", systemImage: "trash")
++        } else {
++            VStack(alignment: .leading) {
++                Text(row.name)
++                Text(row.detail).font(.caption).foregroundStyle(.secondary)
+             }
+         }
+     }
+-    
+-    private func modMetadataURL(for titleId: String) -> URL {
+-        let modsRoot: URL = .modsFolderURL
+-        let metadataDir = modsRoot.appendingPathComponent("metadata")
+-        try? FileManager.default.createDirectory(at: metadataDir, withIntermediateDirectories: true)
+-        return metadataDir.appendingPathComponent("\(titleId).json")
++
++    private func openFolder() {
++        do {
++            let url = try store.directory()
++            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
++            reload()
++            url.openInFiles { opened in
++                if !opened { problem = "Couldn't open Files automatically. Navigate to the folder shown above." }
++            }
++        } catch { problem = error.localizedDescription }
+     }
+-    
+-    private func loadModMetadata(for titleId: String) -> ModMetadata {
+-        let url = modMetadataURL(for: titleId)
+-        
+-        guard let data = try? Data(contentsOf: url) else { return .init() }
+-        
++
++    private func reload() {
++        guard !busy else { return }
+         do {
+-            return try JSONDecoder().decode(ModMetadata.self, from: data)
++            let result = try store.list()
++            mods = result.rows
++            folderPath = "MeloNX/" + result.directory.pathComponents.suffix(3).joined(separator: "/") + "/"
++            if let items = result.items {
++                scanSummary = "Items in folder \(items) · Entries shown \(mods.count)"
++            } else {
++                scanSummary = "No folder yet for this title. Import a mod or open this location in Files."
++            }
++            problem = result.warning
+         } catch {
+-            print("Failed to decode mods.json for \(titleId): \(error)")
+-            return ModMetadata()
++            mods = []
++            folderPath = ""
++            problem = "Couldn't scan mods for \(game.titleId). \(error.localizedDescription)"
+         }
+     }
+-    
+-    private func saveModMetadata() {
+-        guard let game = game else { return }
+-        
+-        let metadata = ModMetadata(mods: mods.map {
+-            Mod(name: $0.filename, path: $0.path, enabled: $0.enabled)
+-        })
+-        
+-        do {
+-            let encoder = JSONEncoder()
+-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+-            let data = try encoder.encode(metadata)
+-            try data.write(to: modMetadataURL(for: game.titleId), options: .atomic)
+-        } catch {
+-            print("Failed to write mods.json: \(error)")
++
++    private func choose(_ mode: ModPickerMode) {
++        guard !busy, picker == nil, pendingMods == nil else { return }
++        pendingPicker = true
++        resultText = nil
++        picker = mode
++    }
++
++    private func pickerClosed() {
++        guard pendingPicker else { return }
++        pendingPicker = false
++        finish(["Files closed without returning a selection. Please try again."], failed: true)
++    }
++
++    private func finish(_ messages: [String], failed: Bool) {
++        progress = nil
++        resultText = messages.isEmpty ? nil : messages.joined(separator: "\n")
++        importFailed = failed
++        reload()
++    }
++
++    private func picked(_ selection: [URL]?, archive: Bool) {
++        pendingPicker = false
++        picker = nil
++        guard let urls = selection else { return }
++        guard !urls.isEmpty else {
++            finish(["Files returned an empty selection. Please try again."], failed: true)
++            return
++        }
++        let sources = urls.map { ($0, $0.startAccessingSecurityScopedResource()) }
++        let reader = ModImportReader(store: store)
++        progress = archive ? "Reading ZIP…" : "Importing patches…"
++        Task { @MainActor in
++            let batch = await Task.detached(priority: .userInitiated) {
++                reader.readFiles(sources, archive: archive)
++            }.value
++            accept(batch)
++        }
++    }
++
++    private func paste(_ providers: [NSItemProvider]) {
++        guard !busy, picker == nil, pendingMods == nil, !providers.isEmpty else { return }
++        resultText = nil
++        progress = "Reading copied mods…"
++        let reader = ModImportReader(store: store)
++        Task { @MainActor in
++            var batch = ModImportReader.Batch(area: reader.area)
++            for item in providers {
++                do { batch.choices += try await reader.receive(item) }
++                catch { batch.errors.append(error.localizedDescription) }
++            }
++            accept(batch)
+         }
+     }
+-    
+-    private func loadData() {
+-        guard let game = game else { return }
+-        
+-        let cool: URL = .modFolderURL(for: game)
+-        modsURL = cool
+-        
+-        let metadata = loadModMetadata(for: game.titleId)
+-        
+-        let contents = (try? FileManager.default.contentsOfDirectory(at: cool, includingPropertiesForKeys: nil)) ?? []
+-        for fileURL in contents {
+-            let relativePath = "mods/\(game.titleId)/\(fileURL.lastPathComponent)"
+-            let savedMod = metadata.mods.first(where: { $0.path == relativePath })
+-            let newUpdate = ModItem(
+-                url: fileURL,
+-                filename: fileURL.lastPathComponent,
+-                path: relativePath,
+-                enabled: savedMod?.enabled ?? true
+-            )
+-            
+-            mods.append(newUpdate)
++
++    // One pasted mod or a single-mod ZIP installs directly. For a pack, ask
++    // which mods to install so conflicting variants aren't enabled together.
++    private func accept(_ batch: ModImportReader.Batch) {
++        if batch.choices.isEmpty {
++            finish(batch.messages + batch.errors, failed: !batch.errors.isEmpty)
++        } else if batch.choices.count == 1 && batch.errors.isEmpty {
++            install(batch, choices: batch.choices)
++        } else {
++            progress = nil
++            selection = ModFolderStore.Selection(rows: batch.choices)
++            pendingMods = batch
+         }
+-        
+-        saveModMetadata()
+     }
+-    
+-    private func handleFileImport(result: Result<[URL], Error>) {
+-        switch result {
+-        case .success(let urls):
+-            var updates: [ModItem] = []
+-            for selectedURL in urls {
+-                guard let game = game,
+-                      selectedURL.startAccessingSecurityScopedResource() else {
+-                    print("Failed to access security-scoped resource")
+-                    return
+-                }
+-                
+-                defer { selectedURL.stopAccessingSecurityScopedResource() }
+-                
+-                do {
+-                    let fileManager = FileManager.default
+-                    let gameModsDirectory: URL = .modFolderURL(for: game)
+-                    
+-                    try? fileManager.createDirectory(at: gameModsDirectory, withIntermediateDirectories: true)
+-                    
+-                    try? fileManager.removeItem(at: gameModsDirectory.appendingPathComponent(selectedURL.lastPathComponent))
+-                    try fileManager.copyItem(at: selectedURL, to: gameModsDirectory.appendingPathComponent(selectedURL.lastPathComponent))
+-                    
+-                    let relativePath = "mods/\(game.titleId)/\(selectedURL.lastPathComponent)"
+-                    let newUpdate = ModItem(
+-                        url: gameModsDirectory.appendingPathComponent(selectedURL.lastPathComponent),
+-                        filename: selectedURL.lastPathComponent,
+-                        path: relativePath,
+-                        enabled: true
+-                    )
+-                    
+-                    updates.append(newUpdate)
+-                    
+-                } catch {
+-                    print("Error copying update file: \(error)")
++
++    private func cancelPack() {
++        guard !busy else { return }
++        pendingMods = nil
++        selection = ModFolderStore.Selection(rows: [])
++    }
++
++    private func addSelected() {
++        guard !busy, let batch = pendingMods, !selection.checked.isEmpty else { return }
++        let items = selection.checked
++        cancelPack()
++        install(batch, choices: items)
++    }
++
++    private func install(_ batch: ModImportReader.Batch, choices: [ModFolderStore.Choice]) {
++        let target = store
++        progress = "Adding mods…"
++        Task { @MainActor in
++            let result = await Task.detached(priority: .userInitiated) {
++                withExtendedLifetime(batch.area) { target.installChoices(choices) }
++            }.value
++            finish(batch.messages + result.messages + batch.errors, failed: result.failed || !batch.errors.isEmpty)
++        }
++    }
++}
++
++// MARK: - ZIP, patch file and paste imports
++
++private nonisolated struct ModImportReader: Sendable {
++    struct Batch: Sendable {
++        let area: ModFolderStaging
++        var choices: [ModFolderStore.Choice] = []
++        var messages: [String] = []
++        var errors: [String] = []
++    }
++
++    let store: ModFolderStore
++    let area = ModFolderStaging()
++
++    func readFiles(_ sources: [(URL, Bool)], archive: Bool) -> Batch {
++        var batch = Batch(area: area)
++        for (url, scoped) in sources {
++            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++            do {
++                if archive {
++                    guard url.pathExtension.lowercased() == "zip" else { throw ModFolderStore.Problem("Choose a ZIP file.") }
++                    batch.choices += try coordinated(url) { file in
++                        try area.unpack(file, store: store) { archive, target in
++                            do {
++                                try Zip.extract(zipPath: archive.path, destination: target.path + "/", overwrite: false)
++                            } catch let error as ZipError {
++                                throw ModFolderStore.Problem(error.description)
++                            }
++                        }
++                    }
++                } else {
++                    batch.messages.append(try coordinated(url) { try store.installPatchFile($0) })
+                 }
++            } catch {
++                batch.errors.append("\(url.lastPathComponent) — \(error.localizedDescription)")
+             }
+-            
+-            
+-            self.mods.append(contentsOf: updates)
+-            saveModMetadata()
+-            
+-        case .failure(let error):
+-            print("File import failed: \(error.localizedDescription)")
+         }
++        return batch
+     }
+-    
+-    private func removeUpdates(at offsets: IndexSet) {
+-        offsets.forEach { removeUpdate(at: IndexSet(integer: $0)) }
++
++    private func coordinated<T>(_ source: URL, read: (URL) throws -> T) throws -> T {
++        var failure: NSError?
++        var outcome: Result<T, Error>?
++        NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &failure) { url in
++            outcome = Result { try read(url) }
++        }
++        if let failure { throw failure }
++        guard let outcome else { throw ModFolderStore.Problem("Files did not provide a readable item.") }
++        return try outcome.get()
+     }
+-    
+-    private func removeUpdate(at indexSet: IndexSet) {
+-        guard let index = indexSet.first else { return }
+-        
+-        let updateToRemove = mods[index]
+-        
+-        do {
+-            try FileManager.default.removeItem(at: updateToRemove.url)
+-            
+-            mods.remove(at: index)
+-            saveModMetadata()
+-        } catch {
+-            print("Failed to remove update: \(error)")
++
++    // Item-provider URLs can expire as soon as the callback returns. Copy in
++    // that callback, whether Files supplies a folder, a temporary copy or a URL.
++    private func snapshot(_ url: URL?, name: String?, inPlace: Bool, error: Error?) throws -> [ModFolderStore.Choice] {
++        guard let url, url.isFileURL else {
++            throw error ?? ModFolderStore.Problem("No readable folder. Copy the named mod in Files or use Import ZIP.")
++        }
++        let scoped = url.startAccessingSecurityScopedResource()
++        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++        if inPlace {
++            return try coordinated(url) { try area.copy($0, suggestedName: name, origin: "Shared from Files", store: store) }
++        }
++        return try area.copy(url, suggestedName: name, origin: "Shared from Files", store: store)
++    }
++
++    @MainActor
++    func receive(_ provider: NSItemProvider) async throws -> [ModFolderStore.Choice] {
++        let name = provider.suggestedName
++        let folder = UTType.folder.identifier
++        let file = UTType.fileURL.identifier
++        var issue: Error?
++        if provider.hasItemConformingToTypeIdentifier(folder) {
++            do {
++                return try await withCheckedThrowingContinuation { continuation in
++                    provider.loadInPlaceFileRepresentation(forTypeIdentifier: folder) { url, inPlace, error in
++                        continuation.resume(with: Result { try snapshot(url, name: name, inPlace: inPlace, error: error) })
++                    }
++                }
++            } catch { issue = error }
++            do {
++                return try await withCheckedThrowingContinuation { continuation in
++                    provider.loadFileRepresentation(forTypeIdentifier: folder) { url, error in
++                        continuation.resume(with: Result { try snapshot(url, name: name, inPlace: false, error: error) })
++                    }
++                }
++            } catch { issue = error }
++        }
++        if provider.hasItemConformingToTypeIdentifier(file) {
++            do {
++                return try await withCheckedThrowingContinuation { continuation in
++                    provider.loadDataRepresentation(forTypeIdentifier: file) { data, error in
++                        let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
++                        continuation.resume(with: Result { try snapshot(url, name: name, inPlace: true, error: error) })
++                    }
++                }
++            } catch { if issue == nil { issue = error } }
+         }
++        throw issue ?? ModFolderStore.Problem("Copy a mod folder in Files or choose a ZIP.")
+     }
+ }

@@ -1,34 +1,54 @@
-# Optional GitHub Actions build. Not executed or uploaded by Codex.
-# Put this at .github/workflows/build-melonx.yml in a small build repository.
-# Put melonx-device-motion.patch and verify-motion.py at that repository's root.
+# Manual test build for MeloNX 2.7 with mod, add-on and controller fixes.
 name: Build MeloNX device motion
 
 on:
   workflow_dispatch:
+    inputs:
+      checks_only:
+        description: Run tests including the iPhone Simulator without packaging an IPA
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.checks_only && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 120
     steps:
-      - name: Read build files
+      - &checkout
+        name: Read build files
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Get the inspected MeloNX revision and apply the patch
+      - &prepare
+        name: Get MeloNX 2.7 and apply the test patches
         shell: bash
         run: |
           set -euo pipefail
-          git init source
-          git -C source remote add origin https://starforgejo.dev/projects/MeloNX
-          git -C source fetch --depth 1 origin 13700519f3abc4e6d7ed8a065b118b2cc59bcd67
-          git -C source checkout --detach FETCH_HEAD
+          revision=13700519f3abc4e6d7ed8a065b118b2cc59bcd67
+          tree=82a29e6f593f6244869481e9a489b8d5154175fe
+          git init -q source
+          git -C source remote add origin https://starforgejo.dev/projects/MeloNX.git
+          # Some hosted runners get HTTP 403 from the upstream forge. Only accept
+          # the same commit and source tree as the official annotated 2.7 tag.
+          if ! git -C source fetch --no-tags --depth 1 origin "$revision"; then
+            echo "Upstream unavailable. Fetching the pinned commit from a GitHub mirror."
+            git -C source fetch --no-tags --depth 1 https://github.com/flyingsquirrel0419/MeloNX-iOS.git "$revision"
+          fi
+          test "$(git -C source rev-parse FETCH_HEAD)" = "$revision"
+          test "$(git -C source rev-parse 'FETCH_HEAD^{tree}')" = "$tree"
+          git -C source checkout --detach "$revision"
           git -C source apply --check "$GITHUB_WORKSPACE/melonx-device-motion.patch"
           git -C source apply "$GITHUB_WORKSPACE/melonx-device-motion.patch"
+          for patch in melonx-mod-manager.patch melonx-patch-switches.patch melonx-addon-fixes.patch melonx-controller-fixes.patch melonx-session-fixes.patch; do
+            git -C source apply --check --whitespace=error "$GITHUB_WORKSPACE/$patch"
+            git -C source apply --whitespace=error "$GITHUB_WORKSPACE/$patch"
+          done
+          git -C source add -N src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/{ModFolderStore,AddonFileStore}.swift
 
       - name: Install the repository's .NET SDK
         uses: actions/setup-dotnet@v6
@@ -44,8 +64,29 @@ jobs:
           dotnet --info
           python3 verify-motion.py source
 
+      - name: Test mod folder discovery, copying, recovery and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mod-tests"
+          cp verify-mods.swift "$RUNNER_TEMP/mod-tests/main.swift"
+          xcrun swiftc -swift-version 5 -default-isolation MainActor \
+            source/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift \
+            "$RUNNER_TEMP/mod-tests/main.swift" -o "$RUNNER_TEMP/mod-tests/test-mods"
+          export MELONX_TEST_EXPORT="$RUNNER_TEMP/mod-tests/swift-export"
+          "$RUNNER_TEMP/mod-tests/test-mods"
+          python3 verify-loader.py source
+
+      - name: Test update and DLC file handling
+        shell: bash
+        run: python3 verify-addons.py source
+
+      - name: Test preferences, picker callbacks, file lifetimes and launch cancellation
+        shell: bash
+        run: python3 verify-session.py source
+
       # Must run AFTER verify-motion.py: that script runs `git diff --check` and
-      # requires that only Swift/xcstrings files differ from the base commit.
+      # limits changes to Swift, strings, pinned native mod files and two app plist changes.
       #
       # The pinned upstream revision needs Ryujinx.LibHac 0.21.0-alpha.129, which
       # only ever lived on a custom feed that no longer serves it (nuget.org's
@@ -55,6 +96,7 @@ jobs:
       # Fallback: if every download fails, put the same .nupkg in this repository
       # at vendor/Ryujinx.LibHac.0.21.0-alpha.129.nupkg (it is hash-checked too).
       - name: Provide Ryujinx.LibHac from a verified local feed
+        if: ${{ !inputs.checks_only }}
         working-directory: source
         shell: bash
         env:
@@ -156,6 +198,7 @@ jobs:
           PY
 
       - name: Build using the repository's Xcode scheme and its .NET build target
+        if: ${{ !inputs.checks_only }}
         working-directory: source
         shell: bash
         run: |
@@ -170,17 +213,35 @@ jobs:
             build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Package an unsigned IPA for later signing
+        if: ${{ !inputs.checks_only }}
         shell: bash
         run: |
           set -euo pipefail
           app="$RUNNER_TEMP/MeloNXDerivedData/Build/Products/Release-iphoneos/MeloNX.app"
-          test -d "$app"
+          python3 - "$app" <<'PY'
+          import os, pathlib, plistlib, sys
+          app = pathlib.Path(sys.argv[1])
+          plist = plistlib.loads((app / 'Info.plist').read_bytes())
+          checks = {
+              "iOS app executable": os.access(app / 'MeloNX', os.X_OK),
+              "native library": (app / 'Frameworks/Ryujinx.Library.dylib').stat().st_size > 0,
+              "motion usage description": "gyro" in plist.get('NSMotionUsageDescription', ''),
+              "Files URL scheme": "shareddocuments" in plist.get('LSApplicationQueriesSchemes', []),
+              "document picker access": plist.get('LSSupportsOpeningDocumentsInPlace') is True,
+              "file sharing": plist.get('UIFileSharingEnabled') is True,
+          }
+          for label, valid in checks.items():
+              print("PASS" if valid else "FAIL", label)
+          if not all(checks.values()):
+              sys.exit("The app did not pass all bundle checks.")
+          PY
           mkdir -p "$RUNNER_TEMP/MeloNXPackage/Payload"
           ditto "$app" "$RUNNER_TEMP/MeloNXPackage/Payload/MeloNX.app"
           cd "$RUNNER_TEMP/MeloNXPackage"
           /usr/bin/zip -qry "$GITHUB_WORKSPACE/MeloNX-device-motion-unsigned.ipa" Payload
 
       - name: Save the unsigned IPA
+        if: ${{ !inputs.checks_only }}
         uses: actions/upload-artifact@v7
         with:
           name: MeloNX-device-motion-unsigned
@@ -189,10 +250,39 @@ jobs:
           retention-days: 7
 
       - name: Save the build log
-        if: always()
+        if: always() && !inputs.checks_only
         uses: actions/upload-artifact@v7
         with:
           name: MeloNX-build-log
           path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  simulator:
+    # Use a clean Mac with a stable iPhone runtime. A slow simulator should
+    # have a separate status from packaging the unsigned IPA.
+    runs-on: macos-26
+    timeout-minutes: 27
+    steps:
+      - *checkout
+      - *prepare
+      - name: Exercise the mod sheet in an iPhone Simulator
+        timeout-minutes: 24
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          python3 -u verify-ios.py source 2>&1 | tee "$GITHUB_WORKSPACE/simulator.log"
+
+      - name: Save the simulator log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: MeloNX-simulator-log
+          path: |
+            simulator.log
+            MeloNX-Manager.*
+            MeloNX-Menu.*
+            MeloNX-Paste.*
           if-no-files-found: ignore
           retention-days: 7

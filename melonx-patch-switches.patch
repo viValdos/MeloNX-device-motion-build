@@ -1,0 +1,193 @@
+diff --git a/src/Ryujinx.HLE/HOS/ModLoader.cs b/src/Ryujinx.HLE/HOS/ModLoader.cs
+index 50d557fa62a848b089a5c4f2b92ec573dc3c9cd5..2500e5a4aaaf74a5cf0370dd656708e68cb5b4b1 100644
+--- a/src/Ryujinx.HLE/HOS/ModLoader.cs
++++ b/src/Ryujinx.HLE/HOS/ModLoader.cs
+@@ -50,12 +50,20 @@ namespace Ryujinx.HLE.HOS
+             public readonly T Path;
+             public readonly bool Enabled;
+ 
+-            public Mod(string name, T path, bool enabled)
++            private readonly IReadOnlyList<Mod> _patchSettings;
++
++            public Mod(string name, T path, bool enabled, IReadOnlyList<Mod> patchSettings = null)
+             {
+                 Name = name;
+                 Path = path;
+                 Enabled = enabled;
++                _patchSettings = patchSettings;
+             }
++
++            // A loose IPS or PCHTXT file can be switched independently of other
++            // patches in the same ExeFS. A disabled parent still wins.
++            internal bool AllowsPatch(FileInfo file) =>
++                Enabled && (_patchSettings?.FirstOrDefault(entry => file.FullName.Equals(entry.Path))?.Enabled ?? true);
+         }
+ 
+         public struct Cheat
+@@ -173,7 +181,8 @@ namespace Ryujinx.HLE.HOS
+ 
+                 if (StrEquals(RomfsDir, modDir.Name))
+                 {
+-                    Mod modData = modMetadata.Mods.FirstOrDefault(x => modDir.Parent.FullName.Equals(x.Path));
++                    Mod modData = modMetadata.Mods.FirstOrDefault(x => modDir.Parent.FullName.Equals(x.Path))
++                        ?? modMetadata.Mods.FirstOrDefault(x => modDir.FullName.Equals(x.Path));
+                     bool enabled = modData?.Enabled ?? true;
+ 
+                     mods.RomfsDirs.Add(mod = new Mod<DirectoryInfo>(dir.Name, modDir, enabled));
+@@ -181,10 +190,11 @@ namespace Ryujinx.HLE.HOS
+                 }
+                 else if (StrEquals(ExefsDir, modDir.Name))
+                 {
+-                    Mod modData = modMetadata.Mods.FirstOrDefault(x => modDir.Parent.FullName.Equals(x.Path));
++                    Mod modData = modMetadata.Mods.FirstOrDefault(x => modDir.Parent.FullName.Equals(x.Path))
++                        ?? modMetadata.Mods.FirstOrDefault(x => modDir.FullName.Equals(x.Path));
+                     bool enabled = modData?.Enabled ?? true;
+ 
+-                    mods.ExefsDirs.Add(mod = new Mod<DirectoryInfo>(dir.Name, modDir, enabled));
++                    mods.ExefsDirs.Add(mod = new Mod<DirectoryInfo>(dir.Name, modDir, enabled, modMetadata.Mods));
+                     types.Append('E');
+                 }
+                 else if (StrEquals(CheatDir, modDir.Name))
+@@ -277,6 +287,18 @@ namespace Ryujinx.HLE.HOS
+                 }
+             }
+ 
++            // The iOS app container can move after an update. Resolve portable
++            // paths for comparisons only, without modifying the JSON on disk.
++            modMetadata.Mods ??= [];
++            modMetadata.Mods.RemoveAll(entry => string.IsNullOrEmpty(entry?.Path));
++            foreach (Mod entry in modMetadata.Mods)
++            {
++                if (entry.Path.StartsWith("./mods/contents/", StringComparison.OrdinalIgnoreCase))
++                {
++                    entry.Path = Path.Combine(AppDataManager.BaseDirPath, entry.Path[2..].Replace('/', Path.DirectorySeparatorChar));
++                }
++            }
++
+             FileInfo fsFile = new(Path.Combine(applicationDir.FullName, RomfsContainer));
+             if (fsFile.Exists)
+             {
+@@ -843,7 +865,9 @@ namespace Ryujinx.HLE.HOS
+                 buildIds.Add(buildId);
+             }
+ 
+-            int GetIndex(string buildId) => buildIds.FindIndex(id => id == buildId); // O(n) but list is small
++            int GetIndex(string buildId) => string.IsNullOrEmpty(buildId)
++                ? -1
++                : buildIds.FindIndex(id => StrEquals(id, buildId));
+ 
+             // Collect patches
+             foreach (Mod<DirectoryInfo> mod in mods)
+@@ -856,6 +880,11 @@ namespace Ryujinx.HLE.HOS
+                 DirectoryInfo patchDir = mod.Path;
+                 foreach (FileInfo patchFile in patchDir.EnumerateFiles())
+                 {
++                    if (!mod.AllowsPatch(patchFile))
++                    {
++                        continue;
++                    }
++
+                     if (StrEquals(".ips", patchFile.Extension)) // IPS|IPS32
+                     {
+                         string filename = Path.GetFileNameWithoutExtension(patchFile.FullName).Split('.')[0];
+diff --git a/src/Ryujinx.HLE/Loaders/Mods/IPSwitchPatcher.cs b/src/Ryujinx.HLE/Loaders/Mods/IPSwitchPatcher.cs
+index 70058fb437dcbdcb9b1a634db7542559a2d5472e..1ec0dd8878050c40611d0e9e5d42d081104affce 100644
+--- a/src/Ryujinx.HLE/Loaders/Mods/IPSwitchPatcher.cs
++++ b/src/Ryujinx.HLE/Loaders/Mods/IPSwitchPatcher.cs
+@@ -92,51 +92,10 @@ namespace Ryujinx.HLE.Loaders.Mods
+             return str.ToString().Trim();
+         }
+ 
+-        static int ParseHexByte(byte c)
+-        {
+-            if (c is >= (byte)'0' and <= (byte)'9')
+-            {
+-                return c - '0';
+-            }
+-            else if (c is >= (byte)'A' and <= (byte)'F')
+-            {
+-                return c - 'A' + 10;
+-            }
+-            else if (c is >= (byte)'a' and <= (byte)'f')
+-            {
+-                return c - 'a' + 10;
+-            }
+-            else
+-            {
+-                return 0;
+-            }
+-        }
+-
+-        // Big Endian
+-        static byte[] Hex2ByteArrayBE(string hexstr)
+-        {
+-            if ((hexstr.Length & 1) == 1)
+-            {
+-                return null;
+-            }
+-
+-            byte[] bytes = new byte[hexstr.Length >> 1];
+-
+-            for (int i = 0; i < hexstr.Length; i += 2)
+-            {
+-                int high = ParseHexByte((byte)hexstr[i]);
+-                int low = ParseHexByte((byte)hexstr[i + 1]);
+-
+-                bytes[i >> 1] = (byte)((high << 4) | low);
+-            }
+-
+-            return bytes;
+-        }
+-
+         // Auto base discovery
+         private static bool ParseInt(string str, out int value)
+         {
+-            if (str[0] == '0' && (str[1] == 'x' || str[1] == 'X'))
++            if (str.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+             {
+                 return int.TryParse(str.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out value);
+             }
+@@ -264,8 +223,15 @@ namespace Ryujinx.HLE.Loaders.Mods
+                     }
+                     else
+                     {
+-                        byte[] patch = Hex2ByteArrayBE(tokens[1]);
+-                        patches.Add((uint)offset, patch);
++                        try
++                        {
++                            patches.Add((uint)offset, Convert.FromHexString(tokens[1]));
++                        }
++                        catch (FormatException)
++                        {
++                            // Never insert null or silently turn malformed bytes into zeros.
++                            ParseWarn();
++                        }
+                     }
+                 }
+             }
+diff --git a/src/Ryujinx.HLE/Loaders/Mods/MemPatch.cs b/src/Ryujinx.HLE/Loaders/Mods/MemPatch.cs
+index d007861e9bbb254c534c0eb68658dbb7b44666d1..c5195e0de6f1044184626cf38bad38a0137a48c4 100644
+--- a/src/Ryujinx.HLE/Loaders/Mods/MemPatch.cs
++++ b/src/Ryujinx.HLE/Loaders/Mods/MemPatch.cs
+@@ -77,15 +77,16 @@ namespace Ryujinx.HLE.Loaders.Mods
+                     continue;
+                 }
+ 
+-                if (patchOffset > memory.Length)
++                // The in-memory program excludes the NSO header. Compare
++                // bounds only after translating from file to program offsets.
++                patchOffset -= protectedOffset;
++                if (patchOffset >= memory.Length || patchSize == 0)
+                 {
+-                    Logger.Warning?.Print(LogClass.ModLoader, $"Attempted to patch out of bounds memory (offset {patchOffset} ({patchOffset:x}) exceeds memory buffer length {memory.Length}).");
++                    Logger.Warning?.Print(LogClass.ModLoader, $"Skipped empty or out-of-range patch at offset {patchOffset:x}.");
+                     continue;
+                 }
+ 
+-                patchOffset -= protectedOffset;
+-
+-                if (patchOffset + patchSize > memory.Length)
++                if (patchSize > memory.Length - patchOffset)
+                 {
+                     Logger.Warning?.Print(LogClass.ModLoader, $"Patch offset ({patchOffset:x}) + size ({patchSize}) is greater than the size of the memory buffer ({memory.Length}). Attempting to fix this...");
+                     patchSize = memory.Length - patchOffset;

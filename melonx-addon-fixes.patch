@@ -1,0 +1,722 @@
+diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/AddonFileStore.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/AddonFileStore.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..4eeb3181dc8b89e4ebfa940e349ff4a35ec10e7e
+--- /dev/null
++++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/AddonFileStore.swift
+@@ -0,0 +1,76 @@
++//
++//  AddonFileStore.swift
++//  MeloNX
++//
++
++import Foundation
++
++/// A manager may index a file already in place, but never replace a different
++/// file just because the JSON index is missing, old, or incomplete.
++struct AddonFileStore {
++    enum Kind: String { case updates, dlc }
++    let documents: URL
++    let titleID: String
++    let kind: Kind
++    private var fm: FileManager { .default }
++
++    init(documents: URL, titleID: String, kind: Kind) throws {
++        self.documents = documents
++        self.titleID = try ModFolderStore.nativeTitleID(titleID)
++        self.kind = kind
++    }
++
++    var index: URL {
++        documents.appendingPathComponent("games").appendingPathComponent(titleID)
++            .appendingPathComponent(kind.rawValue + ".json")
++    }
++
++    var directory: URL {
++        documents.appendingPathComponent(kind.rawValue, isDirectory: true)
++            .appendingPathComponent(titleID, isDirectory: true)
++    }
++
++    func relativePath(_ name: String) -> String { "\(kind.rawValue)/\(titleID)/\(name)" }
++
++    private func requireFile(_ url: URL) throws {
++        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
++        guard values.isRegularFile == true, values.isSymbolicLink != true else {
++            throw ModFolderStore.Problem("Select a regular file.")
++        }
++    }
++
++    func install<Value>(_ source: URL, inspect: (URL) throws -> Value) throws -> (URL, Value) {
++        try requireFile(source)
++        let name = source.lastPathComponent
++        let destination = directory.appendingPathComponent(name, isDirectory: false)
++        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
++        if fm.fileExists(atPath: destination.path) {
++            try requireFile(destination)
++            guard destination.resolvingSymlinksInPath().standardizedFileURL.path ==
++                    source.resolvingSymlinksInPath().standardizedFileURL.path else {
++                throw ModFolderStore.Problem("A different file with that name already exists. No files were replaced.")
++            }
++            return (destination, try inspect(destination))
++        }
++
++        let staging = directory.appendingPathComponent(".import-\(UUID().uuidString)", isDirectory: true)
++        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
++        defer { try? fm.removeItem(at: staging) }
++        let copy = staging.appendingPathComponent(name, isDirectory: false)
++        try fm.copyItem(at: source, to: copy)
++        let value = try inspect(copy)
++        try fm.moveItem(at: copy, to: destination)
++        return (destination, value)
++    }
++
++    func remove(_ file: URL) throws {
++        let expected = directory.standardizedFileURL.path
++        guard file.deletingLastPathComponent().standardizedFileURL.path == expected,
++              file.deletingLastPathComponent().resolvingSymlinksInPath().path ==
++                documents.resolvingSymlinksInPath().appendingPathComponent(kind.rawValue).appendingPathComponent(titleID).path else {
++            throw ModFolderStore.Problem("Only files in this title’s \(kind.rawValue) folder can be deleted here.")
++        }
++        try requireFile(file)
++        try fm.removeItem(at: file)
++    }
++}
+diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/DLCManagerSheet.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/DLCManagerSheet.swift
+index a67d36577cde3a16d2eadea19827788daebcc004..4445ad4fdd1f9944f2df3215403ee784566e25b3 100644
+--- a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/DLCManagerSheet.swift
++++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/DLCManagerSheet.swift
+@@ -13,17 +13,19 @@ struct DLCManagerSheet: View {
+     @EnvironmentObject var ryujinxController: RyujinxController
+     @State private var dlcs: [DLCItem] = []
+     var game: GameInfo?
+-    @State private var jsonURL: URL? = nil
++    @State private var storage: AddonFileStore?
++    @State private var issue: String?
++    private var jsonURL: URL? { storage?.index }
+     @Environment(\.dismiss) var dismiss
+     
+-    class DLCItem: Identifiable, ObservableObject {
++    struct DLCItem: Identifiable {
+         let id = UUID()
+         let url: URL
+         let filename: String
+         let relativePath: String
+         var ncaList: [DownloadableContentNca]
+         
+-        @Published var isEnabled: Bool
++        var isEnabled: Bool
+         
+         init(url: URL, filename: String, relativePath: String, ncaList: [DownloadableContentNca], isEnabled: Bool = false) {
+             self.url = url
+@@ -37,7 +39,10 @@ struct DLCManagerSheet: View {
+     var body: some View {
+         NavigationView {
+             List {
+-                if dlcs.isEmpty {
++                if let issue {
++                    Text(issue).foregroundStyle(.red).font(.footnote)
++                }
++                if dlcs.isEmpty && storage != nil {
+                     emptyStateView
+                 } else {
+                     ForEach(dlcs) { dlc in
+@@ -62,6 +67,7 @@ struct DLCManagerSheet: View {
+                     } label: {
+                         Label("Add DLC", systemImage: "plus")
+                     }
++                    .disabled(storage == nil)
+                 }
+             }
+             .onAppear {
+@@ -101,17 +107,6 @@ struct DLCManagerSheet: View {
+     }
+     
+     private func dlcRow(_ dlc: DLCItem) -> some View {
+-        Group {
+-            if #available(iOS 15, *) {
+-                dlcRowNew(dlc)
+-            } else {
+-                dlcRowOld(dlc)
+-            }
+-        }
+-    }
+-    
+-    @available(iOS 15, *)
+-    private func dlcRowNew(_ dlc: DLCItem) -> some View {
+         Button {
+             toggleDLC(dlc)
+         } label: {
+@@ -126,7 +121,7 @@ struct DLCManagerSheet: View {
+             .contentShape(Rectangle())
+         }
+         .buttonStyle(.plain)
+-        .swipeActions(edge: .trailing) {
++        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+             Button(role: .destructive) {
+                 if let index = dlcs.firstIndex(where: { $0.relativePath == dlc.relativePath }) {
+                     removeDLC(at: IndexSet(integer: index))
+@@ -136,159 +131,84 @@ struct DLCManagerSheet: View {
+             }
+         }
+     }
+-    
+-    private func dlcRowOld(_ dlc: DLCItem) -> some View {
+-        Button {
+-            toggleDLC(dlc)
+-        } label: {
+-            HStack {
+-                Text(dlc.filename)
+-                    .foregroundColor(.primary)
+-                Spacer()
+-                Image(systemName: dlc.isEnabled ? "checkmark.circle.fill" : "circle")
+-                    .foregroundColor(dlc.isEnabled ? .primary : .secondary)
+-                    .imageScale(.large)
+-            }
+-            .contentShape(Rectangle())
+-        }
+-        .contextMenu {
+-            Button {
+-                if let index = dlcs.firstIndex(where: { $0.relativePath == dlc.relativePath }) {
+-                    removeDLC(at: IndexSet(integer: index))
+-                }
+-            } label: {
+-                Label("Delete", systemImage: "trash")
+-            }
+-        }
+-    }
+-    
++
+     private func loadData() {
+-        guard let game = game else { return }
+-        
+-        jsonURL = URL.documentsDirectory
+-            .appendingPathComponent("games")
+-            .appendingPathComponent(game.titleId)
+-            .appendingPathComponent("dlc.json")
+-        
+-        loadJSON()
+-    }
+-    
+-    private func loadJSON() {
+-        guard let jsonURL = jsonURL else { return }
+-        
++        guard let game else { return }
++        storage = nil
++        issue = nil
++        dlcs = []
+         do {
+-            guard FileManager.default.fileExists(atPath: jsonURL.path) else {
+-                createDefaultJSON()
++            let store = try AddonFileStore(documents: .documentsDirectory, titleID: game.titleId, kind: .dlc)
++            let data: Data
++            do {
++                data = try Data(contentsOf: store.index)
++            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++                storage = store
+                 return
+             }
+-            
+-            let data = try Data(contentsOf: jsonURL)
++            var seen = Set<String>()
+             let containers = try JSONDecoder().decode([DownloadableContentContainer].self, from: data)
+-            
+             dlcs = containers.compactMap { container in
+                 let url = URL.documentsDirectory.appendingPathComponent(container.containerPath)
+-                guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+-                let isEnabled = container.downloadableContentNcaList.first?.enabled ?? false
++                guard FileManager.default.fileExists(atPath: url.path), seen.insert(container.containerPath).inserted else { return nil }
+                 return DLCItem(
+                     url: url,
+                     filename: url.lastPathComponent,
+                     relativePath: container.containerPath,
+                     ncaList: container.downloadableContentNcaList,
+-                    isEnabled: isEnabled
++                    isEnabled: container.isEnabled
+                 )
+             }
++            storage = store
+         } catch {
+-            print("Failed to read DLC JSON: \(error)")
+-            createDefaultJSON()
+-        }
+-    }
+-    
+-    private func createDefaultJSON() {
+-        guard let jsonURL = jsonURL else { return }
+-        
+-        do {
+-            try FileManager.default.createDirectory(
+-                at: jsonURL.deletingLastPathComponent(),
+-                withIntermediateDirectories: true
+-            )
+-            let data = try JSONEncoder().encode([DownloadableContentContainer]())
+-            try data.write(to: jsonURL)
+-            dlcs = []
+-        } catch {
+-            print("Failed to create default DLC JSON: \(error)")
++            issue = "Could not read dlc.json. The file was left unchanged. \(error.localizedDescription)"
+         }
+     }
+-    
++
+     private func handleFileImport(result: Result<[URL], Error>) {
++        guard let storage else { return }
+         switch result {
+         case .success(let urls):
+-            var newDLCs: [DLCItem] = []
+-            
++            var added: [DLCItem] = []
++            var paths = Set(dlcs.map(\.relativePath))
++            var errors: [String] = []
+             for selectedURL in urls {
+-                guard let game = game else {
++                let scoped = selectedURL.startAccessingSecurityScopedResource()
++                defer { if scoped { selectedURL.stopAccessingSecurityScopedResource() } }
++                let filename = selectedURL.lastPathComponent
++                let path = storage.relativePath(filename)
++                guard !paths.contains(path) else {
++                    errors.append("\(filename) is already listed.")
+                     continue
+                 }
+-
+-                let hasSecurityScope = selectedURL.startAccessingSecurityScopedResource()
+-                defer {
+-                    if hasSecurityScope {
+-                        selectedURL.stopAccessingSecurityScopedResource()
+-                    }
+-                }
+-                
+                 do {
+-                    let fileManager = FileManager.default
+-                    let gameDLCDirectory = URL.documentsDirectory
+-                        .appendingPathComponent("dlc")
+-                        .appendingPathComponent(game.titleId)
+-                    
+-                    try fileManager.createDirectory(at: gameDLCDirectory, withIntermediateDirectories: true)
+-                    
+-                    let filename = selectedURL.lastPathComponent
+-                    let relativePath = "dlc/\(game.titleId)/\(filename)"
+-                    let destinationURL = URL.documentsDirectory.appendingPathComponent(relativePath)
+-                    
+-                    guard !dlcs.contains(where: { $0.relativePath == relativePath }) else {
+-                        print("DLC already exists: \(filename)")
+-                        continue
+-                    }
+-                    
+-                    try? fileManager.removeItem(at: destinationURL)
+-                    try fileManager.copyItem(at: selectedURL, to: destinationURL)
+-                    
+-                    let ncaList = Ryujinx.getDlcNcaList(titleId: game.titleId, path: destinationURL.path)
+-                    guard !ncaList.isEmpty else {
+-                        print("No valid DLC content found for: \(filename)")
+-                        continue
++                    let (url, ncas) = try storage.install(selectedURL) { local in
++                        let contents = Ryujinx.getDlcNcaList(titleId: storage.titleID, path: local.path)
++                        guard !contents.isEmpty else { throw ModFolderStore.Problem("No DLC for this title.") }
++                        return contents
+                     }
+-                    
+-                    newDLCs.append(DLCItem(
+-                        url: destinationURL,
+-                        filename: filename,
+-                        relativePath: relativePath,
+-                        ncaList: ncaList,
+-                        isEnabled: false
+-                    ))
++                    added.append(DLCItem(url: url, filename: filename, relativePath: path, ncaList: ncas))
++                    paths.insert(path)
+                 } catch {
+-                    print("Error copying DLC file: \(error)")
++                    errors.append("\(filename) — \(error.localizedDescription)")
+                 }
+             }
+-            
+-            guard !newDLCs.isEmpty else { return }
+-            
++            issue = errors.isEmpty ? nil : errors.joined(separator: "\n")
++            guard !added.isEmpty else { return }
+             if !dlcs.contains(where: { $0.isEnabled }) {
+-                newDLCs[0].isEnabled = true
++                added[0].isEnabled = true
+             }
+-            
+-            dlcs.append(contentsOf: newDLCs)
++            dlcs.append(contentsOf: added)
+             saveJSON()
+             ryujinxController.loadGames()
+-            
+         case .failure(let error):
+-            print("File import failed: \(error.localizedDescription)")
++            let failure = error as NSError
++            if failure.domain != "FileImporterManager" || failure.code != 2 {
++                issue = error.localizedDescription
++            }
+         }
+     }
+-    
++
+     private func toggleDLC(_ dlc: DLCItem) {
+         guard let index = dlcs.firstIndex(where: { $0.relativePath == dlc.relativePath }) else { return }
+         dlcs[index].isEnabled.toggle()
+@@ -296,21 +216,21 @@ struct DLCManagerSheet: View {
+     }
+     
+     private func removeDLCs(at offsets: IndexSet) {
+-        offsets.forEach { removeDLC(at: IndexSet(integer: $0)) }
++        offsets.sorted(by: >).forEach { removeDLC(at: IndexSet(integer: $0)) }
+     }
+     
+     private func removeDLC(at indexSet: IndexSet) {
+-        guard let index = indexSet.first else { return }
++        guard let storage, let index = indexSet.first, dlcs.indices.contains(index) else { return }
+         
+         let dlcToRemove = dlcs[index]
+         
+         do {
+-            try FileManager.default.removeItem(at: dlcToRemove.url)
++            try storage.remove(dlcToRemove.url)
+             dlcs.remove(at: index)
+             saveJSON()
+             ryujinxController.loadGames()
+         } catch {
+-            print("Failed to remove DLC: \(error)")
++            issue = error.localizedDescription
+         }
+     }
+     
+@@ -331,9 +251,11 @@ struct DLCManagerSheet: View {
+             let encoder = JSONEncoder()
+             encoder.outputFormatting = .prettyPrinted
+             let data = try encoder.encode(containers)
+-            try data.write(to: jsonURL)
++            try FileManager.default.createDirectory(at: jsonURL.deletingLastPathComponent(), withIntermediateDirectories: true)
++            try data.write(to: jsonURL, options: .atomic)
+         } catch {
+-            print("Failed to save DLC JSON: \(error)")
++            loadData()
++            issue = "Could not save dlc.json. Check the dlc folder in Files. \(error.localizedDescription)"
+         }
+     }
+ }
+diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/UpdateManagerSheet.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/UpdateManagerSheet.swift
+index 72f89b3f7e62a8dca3884972e5843248ae8dc9a3..10152a250c7bf82ba513ac0df4dab4b3629539a9 100644
+--- a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/UpdateManagerSheet.swift
++++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/UpdateManagerSheet.swift
+@@ -14,16 +14,18 @@ struct UpdateManagerSheet: View {
+     @EnvironmentObject var ryujinxController: RyujinxController
+     @State private var updates: [UpdateItem] = []
+     var game: GameInfo?
+-    @State private var jsonURL: URL? = nil
++    @State private var storage: AddonFileStore?
++    @State private var issue: String?
++    private var jsonURL: URL? { storage?.index }
+     @Environment(\.dismiss) var dismiss
+     
+-    class UpdateItem: Identifiable, ObservableObject {
++    struct UpdateItem: Identifiable {
+         let id = UUID()
+         let url: URL
+         let filename: String
+         let relativePath: String
+         
+-        @Published var isSelected: Bool = false
++        var isSelected: Bool = false
+         
+         init(url: URL, filename: String, relativePath: String, isSelected: Bool = false) {
+             self.url = url
+@@ -36,7 +38,10 @@ struct UpdateManagerSheet: View {
+     var body: some View {
+         NavigationView {
+             List {
+-                if updates.isEmpty {
++                if let issue {
++                    Text(issue).foregroundStyle(.red).font(.footnote)
++                }
++                if updates.isEmpty && storage != nil {
+                     emptyStateView
+                 } else {
+                     ForEach(updates) { update in
+@@ -61,6 +66,7 @@ struct UpdateManagerSheet: View {
+                     } label: {
+                         Label("Add Update", systemImage: "plus")
+                     }
++                    .disabled(storage == nil)
+                 }
+             }
+             .onAppear {
+@@ -100,17 +106,6 @@ struct UpdateManagerSheet: View {
+     }
+     
+     private func updateRow(_ update: UpdateItem) -> some View {
+-        Group {
+-            if #available(iOS 15, *) {
+-                updateRowNew(update)
+-            } else {
+-                updateRowOld(update)
+-            }
+-        }
+-    }
+-    
+-    @available(iOS 15, *)
+-    private func updateRowNew(_ update: UpdateItem) -> some View {
+         Button {
+             toggleSelection(update)
+         } label: {
+@@ -125,7 +120,7 @@ struct UpdateManagerSheet: View {
+             .contentShape(Rectangle())
+         }
+         .buttonStyle(.plain)
+-        .swipeActions(edge: .trailing) {
++        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+             Button(role: .destructive) {
+                 if let index = updates.firstIndex(where: { $0.relativePath == update.relativePath }) {
+                     removeUpdate(at: IndexSet(integer: index))
+@@ -135,182 +130,103 @@ struct UpdateManagerSheet: View {
+             }
+         }
+     }
+-    
+-    private func updateRowOld(_ update: UpdateItem) -> some View {
+-        Button {
+-            toggleSelection(update)
+-        } label: {
+-            HStack {
+-                Text(update.filename)
+-                    .foregroundColor(.primary)
+-                Spacer()
+-                Image(systemName: update.isSelected ? "checkmark.circle.fill" : "circle")
+-                    .foregroundColor(update.isSelected ? .primary : .secondary)
+-                    .imageScale(.large)
+-            }
+-            .contentShape(Rectangle())
+-        }
+-        .contextMenu {
+-            Button {
+-                if let index = updates.firstIndex(where: { $0.relativePath == update.relativePath }) {
+-                    removeUpdate(at: IndexSet(integer: index))
+-                }
+-            } label: {
+-                Label("Delete", systemImage: "trash")
+-            }
+-        }
+-    }
+-    
++
+     private func loadData() {
+-        guard let game = game else { return }
+-        
+-        jsonURL = URL.documentsDirectory
+-            .appendingPathComponent("games")
+-            .appendingPathComponent(game.titleId)
+-            .appendingPathComponent("updates.json")
+-        
+-        loadJSON()
+-    }
+-    
+-    private func loadJSON() {
+-        guard let jsonURL = jsonURL else { return }
+-        
++        guard let game else { return }
++        storage = nil
++        issue = nil
++        updates = []
+         do {
+-            guard FileManager.default.fileExists(atPath: jsonURL.path) else {
+-                createDefaultJSON()
++            let store = try AddonFileStore(documents: .documentsDirectory, titleID: game.titleId, kind: .updates)
++            let data: Data
++            do {
++                data = try Data(contentsOf: store.index)
++            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++                storage = store
+                 return
+             }
+-            
+-            let data = try Data(contentsOf: jsonURL)
+-            
+-            guard
+-                let jsonDict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+-                let paths = jsonDict["paths"] as? [String],
+-                let selected = jsonDict["selected"] as? String
+-            else { return }
+-            
+-            let validPaths = paths.filter { relativePath in
+-                FileManager.default.fileExists(
+-                    atPath: URL.documentsDirectory.appendingPathComponent(relativePath).path
+-                )
++            var seen = Set<String>()
++            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
++                  let paths = json["paths"] as? [String],
++                  let selected = json["selected"] as? String else {
++                throw ModFolderStore.Problem("Invalid updates.json format.")
+             }
+-            
+-            updates = validPaths.map { relativePath in
++            updates = paths.compactMap { relativePath in
+                 let url = URL.documentsDirectory.appendingPathComponent(relativePath)
+-                return UpdateItem(
+-                    url: url,
+-                    filename: url.lastPathComponent,
+-                    relativePath: relativePath,
+-                    isSelected: selected == relativePath
+-                )
++                guard FileManager.default.fileExists(atPath: url.path), seen.insert(relativePath).inserted else { return nil }
++                return UpdateItem(url: url, filename: url.lastPathComponent,
++                                  relativePath: relativePath, isSelected: selected == relativePath)
+             }
++            storage = store
+         } catch {
+-            print("Failed to read JSON: \(error)")
+-            createDefaultJSON()
+-        }
+-    }
+-    
+-    private func createDefaultJSON() {
+-        guard let jsonURL = jsonURL else { return }
+-        
+-        do {
+-            try FileManager.default.createDirectory(
+-                at: jsonURL.deletingLastPathComponent(),
+-                withIntermediateDirectories: true
+-            )
+-            let defaultData: [String: Any] = ["selected": "", "paths": [String]()]
+-            let data = try JSONSerialization.data(withJSONObject: defaultData, options: .prettyPrinted)
+-            try data.write(to: jsonURL)
+-            updates = []
+-        } catch {
+-            print("Failed to create default JSON: \(error)")
++            issue = "Could not read updates.json. The file was left unchanged. \(error.localizedDescription)"
+         }
+     }
+-    
++
+     private func handleFileImport(result: Result<[URL], Error>) {
++        guard let storage else { return }
+         switch result {
+         case .success(let urls):
+-            var newUpdates: [UpdateItem] = []
+-            
++            var added: [UpdateItem] = []
++            var paths = Set(updates.map(\.relativePath))
++            var errors: [String] = []
+             for selectedURL in urls {
+-                guard let game = game else {
++                let scoped = selectedURL.startAccessingSecurityScopedResource()
++                defer { if scoped { selectedURL.stopAccessingSecurityScopedResource() } }
++                let filename = selectedURL.lastPathComponent
++                let path = storage.relativePath(filename)
++                guard !paths.contains(path) else {
++                    errors.append("\(filename) is already listed.")
+                     continue
+                 }
+-
+-                let hasSecurityScope = selectedURL.startAccessingSecurityScopedResource()
+-                defer {
+-                    if hasSecurityScope {
+-                        selectedURL.stopAccessingSecurityScopedResource()
+-                    }
+-                }
+-                
+                 do {
+-                    let fileManager = FileManager.default
+-                    let gameUpdatesDirectory = URL.documentsDirectory
+-                        .appendingPathComponent("updates")
+-                        .appendingPathComponent(game.titleId)
+-                    
+-                    try fileManager.createDirectory(at: gameUpdatesDirectory, withIntermediateDirectories: true)
+-                    
+-                    let filename = selectedURL.lastPathComponent
+-                    let relativePath = "updates/\(game.titleId)/\(filename)"
+-                    let destinationURL = URL.documentsDirectory.appendingPathComponent(relativePath)
+-                    
+-                    guard !updates.contains(where: { $0.relativePath == relativePath }) else {
+-                        print("Update already exists: \(filename)")
+-                        continue
+-                    }
+-                    
+-                    try? fileManager.removeItem(at: destinationURL)
+-                    try fileManager.copyItem(at: selectedURL, to: destinationURL)
+-                    
+-                    newUpdates.append(UpdateItem(
+-                        url: destinationURL,
+-                        filename: filename,
+-                        relativePath: relativePath,
+-                        isSelected: false
+-                    ))
++                    let (url, _) = try storage.install(selectedURL) { _ in () }
++                    added.append(UpdateItem(url: url, filename: filename, relativePath: path))
++                    paths.insert(path)
+                 } catch {
+-                    print("Error copying update file: \(error)")
++                    errors.append("\(filename) — \(error.localizedDescription)")
+                 }
+             }
+-            
+-            guard !newUpdates.isEmpty else { return }
+-            
++            issue = errors.isEmpty ? nil : errors.joined(separator: "\n")
++            guard !added.isEmpty else { return }
+             if !updates.contains(where: { $0.isSelected }) {
+-                newUpdates[0].isSelected = true
++                added[0].isSelected = true
+             }
+-            
+-            updates.append(contentsOf: newUpdates)
++            updates.append(contentsOf: added)
+             saveJSON()
+             ryujinxController.loadGames()
+         case .failure(let error):
+-            print("File import failed: \(error.localizedDescription)")
++            let failure = error as NSError
++            if failure.domain != "FileImporterManager" || failure.code != 2 {
++                issue = error.localizedDescription
++            }
+         }
+     }
+-    
++
+     private func toggleSelection(_ update: UpdateItem) {
+         let nowSelected = !update.isSelected
+-        updates.forEach { $0.isSelected = $0.relativePath == update.relativePath && nowSelected }
++        for index in updates.indices {
++            updates[index].isSelected = nowSelected && updates[index].relativePath == update.relativePath
++        }
+         saveJSON()
+     }
+     
+     private func removeUpdates(at offsets: IndexSet) {
+-        offsets.forEach { removeUpdate(at: IndexSet(integer: $0)) }
++        offsets.sorted(by: >).forEach { removeUpdate(at: IndexSet(integer: $0)) }
+     }
+     
+     private func removeUpdate(at indexSet: IndexSet) {
+-        guard let index = indexSet.first else { return }
++        guard let storage, let index = indexSet.first, updates.indices.contains(index) else { return }
+         
+         let updateToRemove = updates[index]
+         
+         do {
+-            try FileManager.default.removeItem(at: updateToRemove.url)
++            try storage.remove(updateToRemove.url)
+             updates.remove(at: index)
+             saveJSON()
+             ryujinxController.loadGames()
+         } catch {
+-            print("Failed to remove update: \(error)")
++            issue = error.localizedDescription
+         }
+     }
+     
+@@ -323,9 +239,11 @@ struct UpdateManagerSheet: View {
+                 "selected": updates.first(where: { $0.isSelected })?.relativePath ?? ""
+             ]
+             let data = try JSONSerialization.data(withJSONObject: jsonDict, options: .prettyPrinted)
+-            try data.write(to: jsonURL)
++            try FileManager.default.createDirectory(at: jsonURL.deletingLastPathComponent(), withIntermediateDirectories: true)
++            try data.write(to: jsonURL, options: .atomic)
+         } catch {
+-            print("Failed to save JSON: \(error)")
++            loadData()
++            issue = "Could not save updates.json. Check the updates folder in Files. \(error.localizedDescription)"
+         }
+     }
+ }
