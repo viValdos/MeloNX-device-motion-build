@@ -109,10 +109,10 @@ index 5272ad6b897de3bc4a36f4a9d7720276f8eb4a6c..7563018d3e0e742ce7e284fd7889bf95
  	<key>UIApplicationSceneManifest</key>
 diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..f6f18b74f30e9237ee8d908f590cdf6f890397c3
+index 0000000000000000000000000000000000000000..6ba7ebaf9ef7e96cb46e844effe10eda7424d59d
 --- /dev/null
 +++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModFolderStore.swift
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,475 @@
 +//
 +//  ModFolderStore.swift
 +//  MeloNX
@@ -281,9 +281,16 @@ index 0000000000000000000000000000000000000000..f6f18b74f30e9237ee8d908f590cdf6f
 +
 +        var warnings = [warning].compactMap { $0 }
 +        var rows: [Row] = []
++        // Index once per scan. Keep the loader's first matching entry even
++        // when a legacy absolute path and a portable path refer to one mod.
++        var firstIndex: [String: Int] = [:]
++        for (index, record) in records.enumerated() {
++            if let path = record["path"] as? String, firstIndex[path] == nil { firstIndex[path] = index }
++        }
 +        func record(_ url: URL) -> Object? {
-+            let keys = paths(for: url)
-+            return records.first { keys.contains($0["path"] as? String ?? "") }
++            guard !firstIndex.isEmpty else { return nil }
++            guard let index = paths(for: url).compactMap({ firstIndex[$0] }).min() else { return nil }
++            return records[index]
 +        }
 +        func append(_ url: URL, as kind: Row.Kind, detail: String, editable: Bool = true) {
 +            let saved = record(url)
@@ -383,6 +390,7 @@ index 0000000000000000000000000000000000000000..f6f18b74f30e9237ee8d908f590cdf6f
 +        guard !stage.resolvingSymlinksInPath().standardizedFileURL.pathComponents.starts(with: src) else {
 +            throw Problem("Select an individual mod folder.")
 +        }
++        try fm.createDirectory(at: documents, withIntermediateDirectories: true)
 +        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
 +        defer { try? fm.removeItem(at: stage) }
 +        let copy = stage.appendingPathComponent(name, isDirectory: true)
@@ -451,6 +459,7 @@ index 0000000000000000000000000000000000000000..f6f18b74f30e9237ee8d908f590cdf6f
 +            throw Problem("A different \(name) is already in exefs. Import the named mod folder or ZIP to keep them separate.")
 +        }
 +        let stage = documents.appendingPathComponent(".mod-import-\(UUID().uuidString)", isDirectory: true)
++        try fm.createDirectory(at: documents, withIntermediateDirectories: true)
 +        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
 +        defer { try? fm.removeItem(at: stage) }
 +        let copy = stage.appendingPathComponent(name)
@@ -580,10 +589,10 @@ index 0000000000000000000000000000000000000000..f6f18b74f30e9237ee8d908f590cdf6f
 +    }
 +}
 diff --git a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
-index 29aa2b3553dc23c14f5334bdef7db53259050536..ec423db8404bcc240e7eae896717447b4ba6ce15 100644
+index 29aa2b3553dc23c14f5334bdef7db53259050536..59c2a5c5992816952eeb9c07626f9be88f5b311a 100644
 --- a/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
 +++ b/src/MeloNX/MeloNX/UI/Main/GamesList/AddonManager/ModsManagerSheet.swift
-@@ -7,305 +7,491 @@
+@@ -7,305 +7,492 @@
  
  import SwiftUI
  import UniformTypeIdentifiers
@@ -744,11 +753,12 @@ index 29aa2b3553dc23c14f5334bdef7db53259050536..ec423db8404bcc240e7eae896717447b
 +                    Section {
 +                        if mods.isEmpty && problem == nil && !busy {
 +                            Text("No Mods Found").foregroundStyle(.secondary)
-+                        }
+                         }
+-                        .onDelete(perform: removeUpdates)
 +                        ForEach(mods) { row in modRow(row) }
 +                    } footer: {
 +                        Text("Restart the game after changing mods. Use the pencil to set a display name.")
-+                    }
+                     }
 +                    Section("Add a mod") {
 +                        Button { choose(.archive) } label: { Label("Import ZIP", systemImage: "doc.zipper") }
 +                        Button { choose(.patches) } label: { Label("Add Patch File (.pchtxt or .ips)", systemImage: "doc.badge.plus") }
@@ -767,9 +777,8 @@ index 29aa2b3553dc23c14f5334bdef7db53259050536..ec423db8404bcc240e7eae896717447b
 +                            Text(folderPath).font(.footnote.monospaced()).textSelection(.enabled)
 +                            Text(scanSummary).foregroundStyle(.secondary)
 +                            Button("Show in Files", action: openFolder).disabled(busy)
-                         }
--                        .onDelete(perform: removeUpdates)
-                     }
++                        }
++                    }
 +                    .font(.footnote)
                  }
              }
@@ -777,30 +786,29 @@ index 29aa2b3553dc23c14f5334bdef7db53259050536..ec423db8404bcc240e7eae896717447b
 +            .navigationTitle(pendingMods == nil ? "\(game.titleName) Mods" : "Choose Mods")
              .navigationBarTitleDisplayMode(.inline)
              .toolbar {
--                ToolbarItem(placement: .navigationBarLeading) {
++                // iOS 15 supports conditional views inside a toolbar item.
++                // Keep the items themselves stable when switching to a pack.
+                 ToolbarItem(placement: .navigationBarLeading) {
 -                    Button("Done") {
 -                        dismiss()
-+                if pendingMods != nil {
-+                    ToolbarItem(placement: .cancellationAction) {
++                    if pendingMods != nil {
 +                        Button("Cancel", action: cancelPack)
++                    } else {
++                        Button("Done") { dismiss() }.disabled(busy)
                      }
--                }
+                 }
 -                
 -                ToolbarItem(placement: .navigationBarTrailing) {
 -                    Button {
 -                        FileImporterManager.shared.importFiles(types: [.folder], allowMultiple: true, completion: handleFileImport)
 -                    } label: {
 -                        Label("Add Mod", systemImage: "plus")
-+                    ToolbarItem(placement: .confirmationAction) {
++                ToolbarItemGroup(placement: .navigationBarTrailing) {
++                    if pendingMods != nil {
 +                        Button("Add (\(selection.selected.count))", action: addSelected)
 +                            .accessibilityIdentifier("mod-add-selected")
 +                            .disabled(selection.selected.isEmpty)
-+                    }
-+                } else {
-+                    ToolbarItem(placement: .navigationBarLeading) {
-+                        Button("Done") { dismiss() }.disabled(busy)
-+                    }
-+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
++                    } else {
 +                        Button(action: reload) { Label("Refresh", systemImage: "arrow.clockwise") }.disabled(busy)
 +                        Menu {
 +                            Button("Import ZIP") { choose(.archive) }

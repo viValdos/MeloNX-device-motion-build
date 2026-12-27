@@ -23,7 +23,11 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct GameInfo {
-    let titleId = ProcessInfo.processInfo.arguments.contains("--paste") ? "0100abcd1234f000" : "0100abcd1234e000"
+    var titleId: String {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--pack") { return "0100abcd1234d000" }
+        return arguments.contains("--paste") ? "0100abcd1234f000" : "0100abcd1234e000"
+    }
     let titleName = "Sample"
 }
 nonisolated struct ZipError: Error { let description: String }
@@ -37,10 +41,14 @@ extension URL {
 }
 @main struct ManagerDemo: App {
     static var shared: URL { FileManager.default.temporaryDirectory.appendingPathComponent("Copied Folder", isDirectory: true) }
+    static var pack: URL { FileManager.default.temporaryDirectory.appendingPathComponent("Sample Pack", isDirectory: true) }
     init() {
         let docs = URL.documentsDirectory
         let title = docs.appendingPathComponent("mods/contents/" + GameInfo().titleId)
-        for (folder, name) in [(title, "1.0.1.pchtxt"), (Self.shared, "shared.pchtxt")] {
+        let fixtures = [(title, "1.0.1.pchtxt"), (Self.shared, "shared.pchtxt"),
+                        (Self.pack.appendingPathComponent("Alpha"), "a.ips"),
+                        (Self.pack.appendingPathComponent("Beta"), "b.ips")]
+        for (folder, name) in fixtures {
             let payload = folder.appendingPathComponent("exefs", isDirectory: true)
             try! FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
             let file = payload.appendingPathComponent(name)
@@ -53,7 +61,7 @@ extension URL {
         WindowGroup {
             ModsManagerSheet(game: GameInfo()).onAppear {
                 if ProcessInfo.processInfo.arguments.contains("--paste") {
-                    let url = Self.shared
+                    let url = ProcessInfo.processInfo.arguments.contains("--pack") ? Self.pack : Self.shared
                     let item = NSItemProvider()
                     item.suggestedName = url.lastPathComponent
                     item.registerFileRepresentation(forTypeIdentifier: UTType.folder.identifier, fileOptions: [], visibility: .all) { reply in
@@ -147,22 +155,57 @@ final class ManagerTests: XCTestCase {
     }
 
     @MainActor
-    func testPasteFolder() {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["--paste"]
-        app.launch()
+    private func tapPaste(_ app: XCUIApplication) {
         let paste = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'mod-paste' OR label == 'Paste'")).firstMatch
         XCTAssertTrue(paste.waitForExistence(timeout: 35), String(app.debugDescription.prefix(5000)))
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: paste)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 12), .completed, String(app.debugDescription.prefix(5000)))
         paste.tap()
+    }
+
+    @MainActor
+    func testPasteFolder() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--paste"]
+        app.launch()
+        tapPaste(app)
         let installed = app.switches["mod-switch-Copied Folder"].firstMatch
         XCTAssertTrue(installed.waitForExistence(timeout: 25), String(app.debugDescription.prefix(5400)))
         XCTAssertEqual(installed.value as? String, "1")
         XCTAssertFalse(app.buttons["mod-add-selected"].firstMatch.exists)
         capture("MeloNX-Paste")
         print("PASS  One copied folder installs directly and gets a named switch")
+    }
+
+    @MainActor
+    func testPastePack() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--paste", "--pack"]
+        app.launch()
+        tapPaste(app)
+        let alpha = app.switches["mod-choice-Alpha"].firstMatch
+        let beta = app.switches["mod-choice-Beta"].firstMatch
+        let add = app.buttons["mod-add-selected"].firstMatch
+        let installed = app.switches["mod-switch-Alpha"].firstMatch
+        XCTAssertTrue(alpha.waitForExistence(timeout: 25), String(app.debugDescription.prefix(5000)))
+        XCTAssertTrue(beta.exists && add.exists && !add.isEnabled)
+        alpha.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertTrue(waitForValue(alpha, "1") && add.isEnabled)
+        app.buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Import ZIP"].firstMatch.waitForExistence(timeout: 12))
+        XCTAssertFalse(installed.exists)
+        tapPaste(app)
+        XCTAssertTrue(alpha.waitForExistence(timeout: 25))
+        XCTAssertTrue(waitForValue(alpha, "0") && !add.isEnabled)
+        alpha.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertTrue(waitForValue(alpha, "1") && waitForValue(beta, "0"))
+        add.tap()
+        XCTAssertTrue(installed.waitForExistence(timeout: 25), String(app.debugDescription.prefix(5000)))
+        XCTAssertEqual(installed.value as? String, "1")
+        XCTAssertFalse(app.switches["mod-switch-Beta"].firstMatch.exists)
+        print("PASS  A copied pack can be cancelled and reopened with no selection, then installs only the chosen mod")
     }
 }
 '''

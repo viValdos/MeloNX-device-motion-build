@@ -245,11 +245,17 @@ func verifyChoices() throws {
     let leaf = library.installChoices(bare)
     try check(try !leaf.failed && library.list().rows.contains { $0.name == "leaf.ips" && $0.enabled == true },
               "A ZIP with a single loose IPS keeps its filename and receives a switch")
+    let fresh = ModFolderStore(documents: base.appendingPathComponent("Fresh/Documents"), titleID: game)
+    try check(!fresh.installChoices(bare).failed && (try fresh.list().rows.first?.name) == "leaf.ips",
+              "A first patch import can create a missing documents directory")
     let archive = incoming.appendingPathComponent("Theme.zip")
     let expanded = try stage.unpack(archive, store: library) { _, directory in
         try mkdir(directory.appendingPathComponent("Theme A/exefs"))
         try mkdir(directory.appendingPathComponent("Theme B/romfs"))
     }
+    let freshPack = ModFolderStore(documents: base.appendingPathComponent("Restored/Documents"), titleID: game)
+    try check(!freshPack.installChoices(expanded).failed && (try freshPack.list().rows.count) == 2,
+              "A first named import can create a missing documents directory")
     try check(expanded.map(\.name) == ["Theme A", "Theme B"], "A ZIP can supply multiple independent folder choices")
     let plain = try stage.unpack(archive, store: library) { _, directory in
         try mkdir(directory.appendingPathComponent("romfs"))
@@ -292,6 +298,20 @@ func verify() throws {
               "Case-insensitive contents lookup keeps original spelling")
     try check(try store.list().rows.count == 1 && !fm.fileExists(atPath: metadata.path), "Repeat scan does not append rows or write JSON")
     try mkdir(metadata.deletingLastPathComponent())
+    let legacy: [String: Any] = ["path": ocean.path, "name": "Legacy", "enabled": false]
+    let moved: [String: Any] = ["path": "./mods/contents/\(game.uppercased())/Ocean", "name": "Moved", "enabled": true]
+    let duplicate: [String: Any] = ["path": ocean.path, "name": "Later", "enabled": true]
+    let olderFirst = try JSONSerialization.data(withJSONObject: ["mods": [legacy, duplicate, moved]])
+    try olderFirst.write(to: metadata)
+    let olderRows = try store.list().rows
+    try check(olderRows.first?.name == "Legacy" && olderRows.first?.enabled == false,
+              "First absolute record wins over a duplicate and a later portable alias")
+    let movedFirst = try JSONSerialization.data(withJSONObject: ["mods": [moved, legacy, duplicate]])
+    try movedFirst.write(to: metadata)
+    let movedRows = try store.list().rows
+    try check(movedRows.first?.name == "Moved" && movedRows.first?.enabled == true,
+              "First portable record wins over later absolute aliases")
+    try check(try Data(contentsOf: metadata) == movedFirst, "Indexing records does not rewrite the settings file")
     try Data(#"{"extra":42,"mods":[{"name":"Other","path":"other","enabled":false}]}"#.utf8).write(to: metadata)
     try store.setEnabled(false, for: one.rows[0])
     let switched = try store.list()
