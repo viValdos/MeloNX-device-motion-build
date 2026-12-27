@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.checks_only && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 120
     steps:
       - &checkout
@@ -81,7 +81,7 @@ jobs:
         shell: bash
         run: python3 verify-addons.py source
 
-      - name: Test picker callbacks, file lifetimes and launch cancellation
+      - name: Test preferences, picker callbacks, file lifetimes and launch cancellation
         shell: bash
         run: python3 verify-session.py source
 
@@ -261,7 +261,6 @@ jobs:
   simulator:
     # Use a clean Mac with a stable iPhone runtime. A slow simulator should
     # have a separate status from packaging the unsigned IPA.
-    needs: build
     runs-on: macos-26
     timeout-minutes: 27
     steps:
@@ -282,7 +281,8 @@ jobs:
           name: MeloNX-simulator-log
           path: |
             simulator.log
-            MeloNX-Selection.*
+            MeloNX-Manager.*
+            MeloNX-Menu.*
             MeloNX-Paste.*
           if-no-files-found: ignore
           retention-days: 7
