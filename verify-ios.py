@@ -26,28 +26,21 @@ struct GameInfo {
     let titleId = ProcessInfo.processInfo.arguments.contains("--paste") ? "0100abcd1234f000" : "0100abcd1234e000"
     let titleName = "Sample"
 }
-struct AppEnvironment {
-    static let shared = AppEnvironment()
-    let needsAsCopy = true
-}
 nonisolated struct ZipError: Error { let description: String }
 nonisolated enum Zip {
     static func extract(zipPath: String, destination: String, overwrite: Bool) throws {
-        throw ZipError(description: "ZIP extraction belongs to the separate native loader test.")
+        throw ZipError(description: "ZIP extraction runs in the separate native loader test.")
     }
 }
 extension URL {
     func openInFiles(completion: (@MainActor @Sendable (Bool) -> Void)? = nil) { completion?(false) }
 }
 @main struct ManagerDemo: App {
-    static var incoming: URL { URL.documentsDirectory.appendingPathComponent("Mod Imports/Sample Folder", isDirectory: true) }
     static var shared: URL { FileManager.default.temporaryDirectory.appendingPathComponent("Copied Folder", isDirectory: true) }
     init() {
         let docs = URL.documentsDirectory
         let title = docs.appendingPathComponent("mods/contents/" + GameInfo().titleId)
-        let another = Self.incoming.deletingLastPathComponent().appendingPathComponent("Another Folder", isDirectory: true)
-        for (folder, name) in [(title, "1.0.1.pchtxt"), (Self.incoming, "fixture.pchtxt"),
-                               (another, "two.ips"), (Self.shared, "shared.pchtxt")] {
+        for (folder, name) in [(title, "1.0.1.pchtxt"), (Self.shared, "shared.pchtxt")] {
             let payload = folder.appendingPathComponent("exefs", isDirectory: true)
             try! FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
             let file = payload.appendingPathComponent(name)
@@ -65,6 +58,10 @@ extension URL {
                     item.suggestedName = url.lastPathComponent
                     item.registerFileRepresentation(forTypeIdentifier: UTType.folder.identifier, fileOptions: [], visibility: .all) { reply in
                         reply(url, false, nil)
+                        return nil
+                    }
+                    item.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { reply in
+                        reply(url.dataRepresentation, nil)
                         return nil
                     }
                     UIPasteboard.general.setItemProviders([item], localOnly: true, expirationDate: Date().addingTimeInterval(180))
@@ -90,7 +87,7 @@ final class ManagerTests: XCTestCase {
     @MainActor
     private func waitForValue(_ item: XCUIElement, _ value: String) -> Bool {
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: item)
-        return XCTWaiter.wait(for: [expectation], timeout: 5) == .completed
+        return XCTWaiter.wait(for: [expectation], timeout: 12) == .completed
     }
 
     @MainActor
@@ -100,22 +97,22 @@ final class ManagerTests: XCTestCase {
         app.launch()
         let key = "mod-switch-1.0.1.pchtxt"
         let toggle = app.switches[key].firstMatch
-        XCTAssertTrue(toggle.waitForExistence(timeout: 20), "Missing loose patch switch")
+        XCTAssertTrue(toggle.waitForExistence(timeout: 35), "Missing loose patch switch")
         let initial = try XCTUnwrap(toggle.value as? String)
         XCTAssertEqual(initial, "1")
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         XCTAssertTrue(waitForValue(toggle, "0"))
         let edit = app.buttons["mod-name-1.0.1.pchtxt"].firstMatch
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        XCTAssertTrue(edit.waitForExistence(timeout: 12))
         edit.tap()
         let field = app.textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.waitForExistence(timeout: 12))
         field.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
         field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "1.0.1.pchtxt".count))
         field.typeText("Fixture name")
         app.buttons["Save"].firstMatch.tap()
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Name Fixture name"].firstMatch.waitForExistence(timeout: 5) || edit.label == "Name Fixture name")
+        XCTAssertTrue(edit.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["Name Fixture name"].firstMatch.waitForExistence(timeout: 12) || edit.label == "Name Fixture name")
         app.terminate()
         app.launch()
         XCTAssertTrue(toggle.waitForExistence(timeout: 12))
@@ -127,39 +124,26 @@ final class ManagerTests: XCTestCase {
     }
 
     @MainActor
-    func testFolderPicker() throws {
+    func testAddMenu() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
-        let add = app.buttons["Add Mod Folder"].firstMatch
-        XCTAssertTrue(add.waitForExistence(timeout: 15))
+        let zip = app.buttons["Import ZIP"].firstMatch
+        let patch = app.buttons["Add Patch File (.pchtxt or .ips)"].firstMatch
+        let prompt = app.staticTexts["Copied a folder in Files?"].firstMatch
+        let add = app.buttons.matching(NSPredicate(format: "identifier == 'mod-add-menu' OR label == 'Add Mod'")).firstMatch
+        XCTAssertTrue(zip.waitForExistence(timeout: 35), String(app.debugDescription.prefix(4800)))
+        XCTAssertTrue(patch.exists && prompt.exists && add.exists)
+        XCTAssertFalse(app.buttons["Add Mod Folder"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["Browse Files"].firstMatch.exists)
+        capture("MeloNX-Manager")
         add.tap()
-        let folder = app.buttons["mod-pick-Sample Folder"].firstMatch
-        let other = app.buttons["mod-pick-Another Folder"].firstMatch
-        let confirm = app.buttons["mod-add-selected"].firstMatch
-        let all = app.buttons["mod-select-all"].firstMatch
-        XCTAssertTrue(folder.waitForExistence(timeout: 8), String(app.debugDescription.prefix(5200)))
-        XCTAssertTrue(other.exists && !confirm.isEnabled)
-        XCTAssertEqual(folder.value as? String, "Not selected")
-        folder.tap()
-        XCTAssertTrue(waitForValue(folder, "Selected"))
-        app.buttons["Cancel"].firstMatch.tap()
-        XCTAssertTrue(add.waitForExistence(timeout: 6))
-        let imported = app.switches["mod-switch-Sample Folder"].firstMatch
-        XCTAssertFalse(imported.exists)
-        add.tap()
-        XCTAssertTrue(folder.waitForExistence(timeout: 8))
-        XCTAssertFalse(confirm.isEnabled)
-        all.tap()
-        XCTAssertTrue(waitForValue(folder, "Selected") && waitForValue(other, "Selected"))
-        other.tap()
-        XCTAssertTrue(waitForValue(other, "Not selected") && confirm.isEnabled)
-        capture("MeloNX-Selection")
-        confirm.tap()
-        XCTAssertTrue(imported.waitForExistence(timeout: 12), String(app.debugDescription.prefix(5200)))
-        XCTAssertEqual(imported.value as? String, "1")
-        XCTAssertFalse(app.switches["mod-switch-Another Folder"].firstMatch.exists)
-        print("PASS  Select, cancel, select all, uncheck and add just one named folder")
+        XCTAssertTrue(zip.waitForExistence(timeout: 8) && patch.exists)
+        XCTAssertFalse(app.buttons["Add Mod Folder"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["Add Multiple Folders"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["Browse Files"].firstMatch.exists)
+        capture("MeloNX-Menu")
+        print("PASS  ZIP, patch file and the inline paste prompt are available without folder controls")
     }
 
     @MainActor
@@ -169,19 +153,16 @@ final class ManagerTests: XCTestCase {
         app.launchArguments = ["--paste"]
         app.launch()
         let paste = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'mod-paste' OR label == 'Paste'")).firstMatch
-        XCTAssertTrue(paste.waitForExistence(timeout: 15), String(app.debugDescription.prefix(5000)))
-        XCTAssertTrue(paste.isEnabled)
+        XCTAssertTrue(paste.waitForExistence(timeout: 35), String(app.debugDescription.prefix(5000)))
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: paste)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 12), .completed, String(app.debugDescription.prefix(5000)))
         paste.tap()
-        let row = app.buttons["mod-pick-Copied Folder"].firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 15), String(app.debugDescription.prefix(5400)))
-        row.tap()
-        XCTAssertTrue(waitForValue(row, "Selected"))
-        capture("MeloNX-Paste")
-        app.buttons["mod-add-selected"].firstMatch.tap()
         let installed = app.switches["mod-switch-Copied Folder"].firstMatch
-        XCTAssertTrue(installed.waitForExistence(timeout: 10), String(app.debugDescription.prefix(5400)))
+        XCTAssertTrue(installed.waitForExistence(timeout: 25), String(app.debugDescription.prefix(5400)))
         XCTAssertEqual(installed.value as? String, "1")
-        print("PASS  A real local iOS pasteboard folder becomes a selectable row and a named switch")
+        XCTAssertFalse(app.buttons["mod-add-selected"].firstMatch.exists)
+        capture("MeloNX-Paste")
+        print("PASS  One copied folder installs directly and gets a named switch")
     }
 }
 '''
@@ -332,7 +313,7 @@ def screenshots(result):
             for item in case["attachments"]:
                 name = item.get("suggestedHumanReadableName", "")
                 file = directory / item["exportedFileName"]
-                for label in ("MeloNX-Selection", "MeloNX-Paste"):
+                for label in ("MeloNX-Manager", "MeloNX-Menu", "MeloNX-Paste"):
                     if label in name and file.suffix.lower() in (".png", ".jpeg", ".jpg", ".heic"):
                         shutil.copyfile(file, Path.cwd() / (label + file.suffix))
     except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:

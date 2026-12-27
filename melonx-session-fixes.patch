@@ -886,8 +886,106 @@ index 98119620f882df8fd3cfcd1528c6567cd6c6ac93..0fdf03421ee88d6ef8e7dbaf2f1e01cc
          tabBarHeightConstraint?.constant = tabBarHeight
  
          for button in tabBarButtons {
+diff --git a/src/MeloNX/MeloNX/UI/Main/Settings/NativeSettingsManager.swift b/src/MeloNX/MeloNX/UI/Main/Settings/NativeSettingsManager.swift
+index 673d80ff0278c170fc235c1e712c124bca253a2c..fdde22d324e1c6fe9969a92c32bdec9a793ae50e 100644
+--- a/src/MeloNX/MeloNX/UI/Main/Settings/NativeSettingsManager.swift
++++ b/src/MeloNX/MeloNX/UI/Main/Settings/NativeSettingsManager.swift
+@@ -91,7 +91,7 @@ class NativeSettingsManager: ObservableObject {
+         if T.self == Bool.self {
+             return Setting<T>.getOrCreateSetting(named: member, default: false as? T, self: self)
+         } else if T.self == Double.self {
+-            return Setting<T>.getOrCreateSetting(named: member, default: 0 as? T, self: self)
++            return Setting<T>.getOrCreateSetting(named: member, default: 0.0 as? T, self: self)
+         }
+         
+         return Setting<T>.getOrCreateSetting(named: member, default: nil, self: self)
+@@ -117,13 +117,12 @@ class Setting<T: Any>: Hashable, AnySettingProtocol {
+     weak var parent: NativeSettingsManager?
+     
+     func hash(into hasher: inout Hasher) {
+-        if let parent {
+-            hasher.combine(ObjectIdentifier(parent))
+-        }
++        // Equality does not depend on the default value. A weak parent can
++        // disappear while the setting is a member of a Set.
+         hasher.combine(name)
+-        hasher.combine(ObjectIdentifier(Mirror(reflecting: uddefault).subjectType))
++        hasher.combine(ObjectIdentifier(T.self))
+     }
+-    
++
+     var projectedValue: Binding<T> {
+         Binding(get: { self.value }, set: { self.value = $0 })
+     }
+@@ -220,44 +219,33 @@ class Setting<T: Any>: Hashable, AnySettingProtocol {
+     }
+     
+     private func encodeToData<U>(_ value: U) -> Data? {
+-        if let nsCodingValue = value as? NSCoding {
+-            return try? NSKeyedArchiver.archivedData(withRootObject: nsCodingValue, requiringSecureCoding: false)
++        if let object = value as? NSSecureCoding,
++           let data = try? NSKeyedArchiver.archivedData(withRootObject: object, requiringSecureCoding: true) {
++            return data
+         }
+-        
+-        if let codableValue = value as? Encodable {
+-            let encoder = PropertyListEncoder()
+-            encoder.outputFormat = .binary
+-            return try? encoder.encode(codableValue)
+-        }
+-        
+-        if let codableValue = value as? Encodable {
+-            return try? JSONEncoder().encode(codableValue)
+-        }
+-        
+-        return nil
++        guard let value = value as? Encodable else { return nil }
++        let encoder = PropertyListEncoder()
++        encoder.outputFormat = .binary
++        if let data = try? encoder.encode(value) { return data }
++        // Top-level scalars can be Codable without being a valid property list.
++        return try? JSONEncoder().encode(value)
+     }
+-    
++
+     private func decodeFromData<U>(_ data: Data, as type: U.Type) -> U? {
+-        if let decoded = try? NSKeyedUnarchiver.unarchiveTopLevelObjectWithData(data) as? U {
+-            return decoded
+-        }
+-        
+-        if let decodableType = type as? Decodable.Type {
+-            let decoder = PropertyListDecoder()
+-            if let decoded = try? decoder.decode(decodableType, from: data) as? U {
+-                return decoded
+-            }
++        // Only hand actual keyed archives to the unarchiver. Other preferences
++        // can be property lists or JSON, including top-level scalar values.
++        if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
++           plist["$archiver"] as? String == "NSKeyedArchiver" {
++            var allowed: [AnyClass] = [NSArray.self, NSDictionary.self, NSSet.self, NSNumber.self,
++                                       NSData.self, NSDate.self, NSURL.self, NSString.self, NSUUID.self, NSNull.self]
++            if let expected = type as? AnyClass, expected is NSSecureCoding.Type { allowed.append(expected) }
++            return try? NSKeyedUnarchiver.unarchivedObject(ofClasses: allowed, from: data) as? U
+         }
+-        
+-        if let decodableType = type as? Decodable.Type {
+-            if let decoded = try? JSONDecoder().decode(decodableType, from: data) as? U {
+-                return decoded
+-            }
+-        }
+-        
+-        return nil
++        guard let decodable = type as? Decodable.Type else { return nil }
++        if let decoded = try? PropertyListDecoder().decode(decodable, from: data) as? U { return decoded }
++        return try? JSONDecoder().decode(decodable, from: data) as? U
+     }
+-    
++
+     static func get(named name: String, default defaultValue: T?, self: NativeSettingsManager?) -> Setting<T>? {
+         let titleId = self?.pullOriginal == true ? self?.titleId ?? "" : ""
+         if let setting = self?.settings.first(where: { ($0 as? Setting<T>)?.name == name + titleId }) as? Setting<T> {
 diff --git a/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift b/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
-index cec234f4696ded99e08b2b18aaf0ca858ad42178..495379ad82546a5bb60f031cf6a5bdb9ebb1d7c3 100644
+index cec234f4696ded99e08b2b18aaf0ca858ad42178..15afeaf45322db11d801d9da11a995f4cca6336f 100644
 --- a/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
 +++ b/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
 @@ -124,7 +124,8 @@ struct PerGameSettingsView: View {
@@ -900,8 +998,23 @@ index cec234f4696ded99e08b2b18aaf0ca858ad42178..495379ad82546a5bb60f031cf6a5bdb9
      }
      
      init(_ titleId: String) {
+@@ -592,14 +593,4 @@ struct PerGameSettingsView: View {
+         }
+     }
+     
+-    private var hasAvailableControllers: Bool {
+-        !ControllerManager.shared.allControllers
+-            .filter { !contains(ControllerManager.shared.selectedControllers, value: $0) }
+-            .isEmpty
+-    }
+-    
+-    func contains(_ array: [String], value: BaseController) -> Bool {
+-        array.contains { $0 == value.id }
+-    }
+-    
+ }
 diff --git a/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift b/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
-index 48371fb4311ff13d235f9e1108aecfd190a0107d..b8d05290a1b161a8f7db5a003028703ca1cc55d4 100644
+index 48371fb4311ff13d235f9e1108aecfd190a0107d..33da6ffdca7426e291ad22d9a9fa2e150b78a478 100644
 --- a/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
 +++ b/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
 @@ -165,7 +165,8 @@ struct SettingsView: View {
@@ -914,7 +1027,41 @@ index 48371fb4311ff13d235f9e1108aecfd190a0107d..b8d05290a1b161a8f7db5a003028703c
      }
      
      // MARK: - Body
-@@ -1147,6 +1148,7 @@ struct FolderListView: View {
+@@ -731,13 +732,11 @@ struct SettingsView: View {
+                         ControllerRow(index: index, controllerId: entry.id, controllerManager: controllerManager)
+                     }
+                 }
+-                if hasAvailableControllers {
++                if !controllerManager.availableControllers.isEmpty {
+                     Menu {
+-                        ForEach(controllerManager.allControllers.filter {
+-                            !contains(controllerManager.selectedControllers, value: $0)
+-                        }) { controller in
++                        ForEach(controllerManager.availableControllers) { controller in
+                             Button(controller.name) {
+-                                controllerManager.selectedControllers.append(controller.id)
++                                controllerManager.addController(controller)
+                             }
+                         }
+                     } label: {
+@@ -1092,16 +1091,6 @@ struct SettingsView: View {
+         }
+     }
+     
+-    private var hasAvailableControllers: Bool {
+-        !ControllerManager.shared.allControllers
+-            .filter { !contains(ControllerManager.shared.selectedControllers, value: $0) }
+-            .isEmpty
+-    }
+-    
+-    func contains(_ array: [String], value: BaseController) -> Bool {
+-        array.contains { $0 == value.id }
+-    }
+-    
+     private func loadSettings() { ryujinxController.loadConfig() }
+ }
+ 
+@@ -1147,6 +1136,7 @@ struct FolderListView: View {
                      
                      Button(role: .destructive) {
                          folderManager.bookmarks.removeAll(where: { $0 == path })
@@ -922,7 +1069,7 @@ index 48371fb4311ff13d235f9e1108aecfd190a0107d..b8d05290a1b161a8f7db5a003028703c
                      } label: {
                          Image(systemName: "xmark.circle.fill")
                              .foregroundColor(.secondary)
-@@ -1158,10 +1160,17 @@ struct FolderListView: View {
+@@ -1158,10 +1148,17 @@ struct FolderListView: View {
              
              Button {
                  FileImporterManager.shared.importFiles(types: [.folder]) { result in

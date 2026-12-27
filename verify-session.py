@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the actual picker callbacks, scope lifetime and game wait loop.
+"""Exercise the picker callbacks, preference storage, scope lifetime and game wait loop.
 
 The document picker, permissions and device readiness are test doubles.
 The filesystem, Swift tasks, cancellation and app code run for real.
@@ -32,16 +32,14 @@ def fixture(app):
     assert "updateGameAccess()" in core and "ROMFolderManager.shared.libraryFolders()" in core
     assert "loadBookmarks()" not in core and "updated[index] = fresh" in folders
     sheet = read("UI/Main/GamesList/AddonManager/ModsManagerSheet.swift")
-    callbacks = between(sheet, "    private func choose(", "    private func paste(")
-    callbacks += between(sheet, "    private nonisolated static func readSelection(", "// MARK: - Folder selection")
-    chooser = sheet[sheet.index("    private func browse("):].replace("NSItemProvider", "TestProvider")
-    chooser = chooser.replace("private func receive(", "func receive(").replace("private func install()", "func install()")
+    assert all(term not in sheet for term in ["Add Mod Folder", "Browse Files", "ModFolderChooser", ".onDrop(", "Mod Imports"])
+    assert all(term in sheet for term in ["Import ZIP", "Add Patch File", "Copied a folder in Files?", "PasteButton"])
+    callbacks = sheet[sheet.index("    private func choose("):].replace("NSItemProvider", "TestProvider")
     importer = between(importer, "class FileImporterManager:", "extension FileImporterManager {")
     for action in ("startAccessing", "stopAccessing"):
         token = action + "SecurityScopedResource()"
         replacement = action + "TestScope()"
-        assert token in importer and token in callbacks and token in chooser and token in grants and token in game_access
-        chooser = chooser.replace(token, replacement)
+        assert token in importer and token in callbacks and token in grants and token in game_access
         importer = importer.replace(token, replacement)
         callbacks = callbacks.replace(token, replacement)
         grants = grants.replace(token, replacement)
@@ -49,8 +47,16 @@ def fixture(app):
     declarations = between(sheet, "private enum ModPickerMode:", "struct ModsManagerSheet:")
     state = between(core, "public enum StartedState", "public final class RyujinxController")
     wait = waiting[waiting.index("    private func waitForLaunch()"):]
+    # Run the real settings storage in a throwaway suite. Omit only the UI publisher.
+    settings = read("UI/Main/Settings/NativeSettingsManager.swift")
+    settings = settings[settings.index("infix operator ?="):]
+    settings = settings.replace(between(settings, "        NotificationCenter.default.publisher", "    }\n    \n    static func setShared"), "")
+    settings = settings.replace("    private var cancellables = Set<AnyCancellable>()",
+                                "    let objectWillChange = TestChangePublisher()")
+    settings = settings.replace("UserDefaults.standard", "PreferenceTest.defaults")
+    assert "UserDefaults." not in settings
     return (STUBS.replace("// GAME_ACCESS", game_access) + grants + state + WAITING + wait +
-            importer + declarations + MANAGER + callbacks + CHOOSER + chooser + TESTS)
+            importer + declarations + MANAGER + callbacks + PREFERENCES + settings + TESTS)
 
 
 STUBS = r'''
@@ -177,7 +183,14 @@ nonisolated struct NSFileCoordinator {
 nonisolated struct ZipError: Error { let description: String }
 nonisolated enum Zip {
     static func extract(zipPath: String, destination: String, overwrite: Bool) throws {
-        throw ZipError(description: "Invalid ZIP test fixture")
+        let name = URL(fileURLWithPath: zipPath).lastPathComponent
+        guard name == "one.zip" || name == "pack.zip" else { throw ZipError(description: "Invalid ZIP test fixture") }
+        precondition(!overwrite)
+        for mod in (name == "pack.zip" ? ["Alpha", "Beta"] : ["Only Mod"]) {
+            let folder = URL(fileURLWithPath: destination).appendingPathComponent(mod + "/romfs")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(mod.utf8).write(to: folder.appendingPathComponent("payload.txt"))
+        }
     }
 }
 '''
@@ -201,36 +214,74 @@ private final class Manager {
     var pendingPicker = false
     var picker: ModPickerMode?
     var rows: [ModFolderStore.Row] = []
+    var pendingMods: ModImportReader.Batch?
+    var selection = ModFolderStore.Selection(rows: [])
+    func copied(_ items: [TestProvider]) { paste(items) }
+    func confirm() { addSelected() }
+    func cancel() { cancelPack() }
     init(_ store: ModFolderStore) { self.store = store }
     func reload() { rows = (try? store.list().rows) ?? [] }
     func begin(_ mode: ModPickerMode) -> ModDocumentPicker {
         choose(mode)
-        return ModDocumentPicker(mode: picker!, finish: picked)
+        return ModDocumentPicker(mode: picker!) { self.picked($0, archive: mode == .archive) }
     }
     func dismiss() { picker = nil; pickerClosed() }
 '''
 
-CHOOSER = '''
-private final class ChooserHarness {
-    let store: ModFolderStore
-    let area = ModFolderStaging()
-    var selection = ModFolderStore.Selection()
-    var waitingForPicker = false
-    var picker: ModPickerMode?
-    var status: String?
-    var notice: String?
-    var installing = false
-    var done = false
-    var failed = false
-    var busy: Bool { status != nil || picker != nil }
-    var reader: ModFolderReader { ModFolderReader(store: store, area: area) }
-    init(_ store: ModFolderStore) { self.store = store }
-    func begin(_ mode: ModPickerMode) -> ModDocumentPicker {
-        browse(mode)
-        return ModDocumentPicker(mode: picker!) { self.picked($0, mode: mode) }
+PREFERENCES = r'''
+struct Binding<T> {
+    let get: () -> T
+    let set: (T) -> Void
+}
+struct TestChangePublisher { func send() {} }
+struct PreferenceTest {
+    static let suite = "MeloNX-Tests-" + UUID().uuidString
+    static let defaults = UserDefaults(suiteName: suite)!
+    struct Scalar: Codable {
+        let count: Int
+        init(_ number: Int) { count = number }
+        init(from decoder: Decoder) throws { count = try decoder.singleValueContainer().decode(Int.self) }
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(count)
+        }
     }
-    func dismiss() { picker = nil; pickerClosed() }
-    func finish(_ messages: [String], _ failed: Bool) { done = true; self.failed = failed }
+    struct Record: Codable { let amount: Int }
+    static func run() throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let global = NativeSettingsManager()
+        let number: Setting<Double> = global.number
+        Checks.check(number.value == 0.0, "A floating point preference without a value starts at zero")
+        let explicit = Setting<Double>(name: "number", defaultAny: 2, parent: global)
+        let implicit = Setting<Double>(name: "number", defaultAny: nil, parent: global)
+        Checks.check(Set([explicit, implicit]).count == 1, "Equal settings hash alike with different defaults")
+        let value = global.scalar(Scalar(0))
+        value.value = Scalar(70)
+        Checks.check(NativeSettingsManager().scalar(Scalar(1)).value.count == 70,
+                     "A single-value Codable preference survives a new settings manager")
+        let record = global.record(Record(amount: 2))
+        record.value = Record(amount: 33)
+        Checks.check(record.value.amount == 33, "Read a saved structured preference")
+        defaults.set(try JSONEncoder().encode(Record(amount: 19)), forKey: "record")
+        Checks.check(record.value.amount == 19, "Read an existing JSON preference")
+        defaults.set(try PropertyListEncoder().encode(Record(amount: 11)), forKey: "record")
+        Checks.check(record.value.amount == 11, "Read an existing binary property list")
+        let archive = try NSKeyedArchiver.archivedData(withRootObject: NSString(string: "label"), requiringSecureCoding: false)
+        defaults.set(archive, forKey: "legacy")
+        Checks.check(global.legacy("default").value == "label", "Read an archived Foundation preference")
+        defaults.set(Data([0xFF, 0xFE, 1]), forKey: "record")
+        Checks.check(record.value.amount == 2, "Damaged preference uses its fallback")
+        let local = NativeSettingsManager("0100abcd1234e000", true)
+        let game = local.scalar(Scalar(0))
+        Checks.check(game.value.count == 70, "An unset override uses the global preference")
+        game.value = Scalar(20)
+        Checks.check(game.value.count == 20 && value.value.count == 70 && NativeSettingsManager.exists(local.titleId),
+                     "Changing a per-game value leaves the global preference untouched")
+        local.reset()
+        Checks.check(game.value.count == 70 && !NativeSettingsManager.exists(local.titleId),
+                     "Resetting overrides restores the global preference")
+    }
+}
 '''
 
 TESTS = r'''
@@ -249,6 +300,7 @@ TESTS = r'''
         throw ModFolderStore.Problem("Timed out waiting for a test callback.")
     }
     static func main() async throws {
+        try PreferenceTest.run()
         let game = GameInfo(id: "A")
         let other = GameInfo(id: "B")
         let controller = RyujinxController()
@@ -302,60 +354,40 @@ TESTS = r'''
         let library = ModFolderStore(documents: docs, titleID: "0100abcd1234e000")
         let sheet = Manager(library)
         let scope = ScopeCounter.shared
-        let chooser = ChooserHarness(library)
-        let selection = chooser.begin(.folders)
-        let delegate = selection.makeCoordinator()
-        let picker = selection.makeUIViewController(context: .init(coordinator: delegate))
-        check(picker.types == [.folder] && !picker.copied && picker.allowsMultipleSelection,
-              "Browse Files requests directories in place on copy-mode installs")
-        delegate.documentPicker(picker, didPickDocumentsAt: [source])
-        delegate.documentPickerWasCancelled(picker)
-        chooser.dismiss()
-        try await until { !chooser.busy }
-        check(chooser.selection.rows.map(\.name) == [source.lastPathComponent] && chooser.notice == nil,
-              "Successful picker callback survives late cancel and dismissal")
-        check(scope.active == 0 && scope.total == 1, "The folder scope is balanced after copying")
-        check(try library.list().rows.isEmpty && chooser.selection.checked.isEmpty, "A callback previews without installing")
-        chooser.install()
-        check(!chooser.installing, "Add is inactive for an empty selection")
-        chooser.selection.toggleAll()
-        chooser.install()
-        try await until { chooser.done }
-        check(try !chooser.failed && library.list().rows.map(\.name) == [source.lastPathComponent],
-              "Confirming a checked row creates the named mod")
+        sheet.copied([TestProvider(url: source, suggestedName: source.lastPathComponent, mode: .inPlace)])
+        try await until { !sheet.busy }
+        check(sheet.pendingMods == nil && sheet.rows.map(\.name) == [source.lastPathComponent] && !sheet.importFailed,
+              "Paste imports one copied mod directly without a folder screen")
+        check(scope.active == 0 && scope.total == 1, "The paste access scope is balanced after copying")
         let installed = try library.directory().appendingPathComponent("Sample 21'9 Mod/exefs/1.0.1.pchtxt")
-        check(try Data(contentsOf: installed) == data, "Coordinator copied the entire named folder")
-        let next = ChooserHarness(library)
-        let noURL = next.begin(.folders)
-        let multiple = noURL.makeCoordinator()
-        let many = noURL.makeUIViewController(context: .init(coordinator: multiple))
-        check(many.allowsMultipleSelection && many.types == [.folder], "Multi-folder picker keeps directory type")
-        multiple.documentPicker(many, didPickDocumentsAt: [])
-        next.dismiss()
-        check(next.notice?.contains("empty selection") == true, "Empty selection reports a specific result")
-        let cancelledPicker = next.begin(.folders).makeCoordinator()
-        cancelledPicker.documentPickerWasCancelled(picker)
-        next.dismiss()
-        check(next.notice == nil && !next.busy && next.selection.rows.isEmpty, "Cancel returns to the chooser without writing")
-        _ = next.begin(.folders)
-        next.dismiss()
-        check(next.notice?.contains("returned no folders") == true, "Dismissal with no delegate is visible")
-        next.receive([TestProvider(url: source, suggestedName: "From Copy", mode: .copy),
+        check(try Data(contentsOf: installed) == data, "The copied payload is byte-for-byte identical")
+        sheet.copied([TestProvider(url: source, suggestedName: "From Copy", mode: .copy),
                       TestProvider(url: nil, suggestedName: nil, mode: .inPlace),
-                      TestProvider(url: source, suggestedName: "From Drop", mode: .inPlace),
+                      TestProvider(url: source, suggestedName: "From Files", mode: .inPlace),
                       TestProvider(url: source, suggestedName: "From URL", mode: .fileURL),
                       TestProvider(url: source, suggestedName: "From Fallback", mode: .fallback)])
-        try await until { !next.busy }
-        check(next.selection.rows.map(\.name) == ["From Copy", "From Drop", "From URL", "From Fallback"],
-              "Every valid provider is processed, including file URL fallback")
-        check(next.notice != nil && next.selection.selected.isEmpty && scope.active == 0,
-              "An empty provider reports an error without checking rows or leaking access")
-        let another = next.begin(.folders).makeCoordinator()
-        another.documentPicker(picker, didPickDocumentsAt: [source, base.appendingPathComponent("Missing")])
-        next.dismiss()
-        try await until { !next.busy }
-        check(next.selection.rows.count == 5 && next.notice?.contains("Missing") == true && scope.active == 0,
-              "Multiple folder URLs preserve successful rows and release all access after errors")
+        try await until { !sheet.busy }
+        check(sheet.selection.rows.map(\.name) == ["From Copy", "From Files", "From URL", "From Fallback"],
+              "All available paste representations work, including file URL fallback")
+        check(sheet.pendingMods?.errors.count == 1 && sheet.selection.selected.isEmpty && scope.active == 0,
+              "An empty provider reports an error without checking mods or leaking access")
+        sheet.confirm()
+        check(!sheet.busy && sheet.pendingMods != nil, "Empty pack selections cannot be installed")
+        sheet.cancel()
+        check(try sheet.pendingMods == nil && library.list().rows.count == 1, "Cancelling a pack leaves installed mods alone")
+        let noURL = sheet.begin(.patches)
+        let multiple = noURL.makeCoordinator()
+        let many = noURL.makeUIViewController(context: .init(coordinator: multiple))
+        multiple.documentPicker(many, didPickDocumentsAt: [])
+        sheet.dismiss()
+        check(sheet.resultText?.contains("empty selection") == true, "Empty selection reports a specific result")
+        let cancelPicker = sheet.begin(.archive).makeCoordinator()
+        cancelPicker.documentPickerWasCancelled(many)
+        sheet.dismiss()
+        check(sheet.resultText == nil && !sheet.busy && sheet.rows.count == 1, "Cancel returns to the manager without an error")
+        _ = sheet.begin(.archive)
+        sheet.dismiss()
+        check(sheet.resultText?.contains("without returning") == true, "Dismissal with no delegate is visible")
         let fileInput = sheet.begin(.patches)
         let fileDelegate = fileInput.makeCoordinator()
         let files = fileInput.makeUIViewController(context: .init(coordinator: fileDelegate))
@@ -363,6 +395,7 @@ TESTS = r'''
         let copied = base.appendingPathComponent("copy.ips")
         try data.write(to: copied)
         fileDelegate.documentPicker(files, didPickDocumentsAt: [copied])
+        fileDelegate.documentPickerWasCancelled(files)
         sheet.dismiss()
         try await until { !sheet.busy }
         check(sheet.rows.count == 2 && !sheet.importFailed && scope.active == 0, "Readable temporary copy works without a security scope")
@@ -378,6 +411,34 @@ TESTS = r'''
         check(sheet.importFailed && sheet.resultText?.contains("Invalid ZIP test fixture") == true &&
               sheet.rows.count == 2 && scope.active == 0, "A failed archive reports the cause and preserves the list")
 
+        let dirInput = sheet.begin(.patches).makeCoordinator()
+        dirInput.documentPicker(files, didPickDocumentsAt: [source])
+        sheet.dismiss()
+        try await until { !sheet.busy }
+        check(sheet.importFailed && sheet.rows.count == 2 && scope.active == 0,
+              "A directory cannot be imported through the patch-file action")
+        func sendZIP(_ name: String) async throws {
+            let item = base.appendingPathComponent(name)
+            try data.write(to: item)
+            let delegate = sheet.begin(.archive).makeCoordinator()
+            delegate.documentPicker(archive, didPickDocumentsAt: [item])
+            delegate.documentPickerWasCancelled(archive)
+            sheet.dismiss()
+            try await until { !sheet.busy }
+        }
+        try await sendZIP("one.zip")
+        check(sheet.pendingMods == nil && sheet.rows.contains { $0.name == "Only Mod" && $0.enabled == true },
+              "A single-mod ZIP installs directly even after late cancellation")
+        try await sendZIP("pack.zip")
+        check(sheet.selection.rows.map(\.name) == ["Alpha", "Beta"] && sheet.selection.checked.isEmpty,
+              "ZIP variants are listed by name without enabling both")
+        let alpha = sheet.selection.rows[0]
+        sheet.selection.set(alpha, selected: true)
+        sheet.confirm()
+        try await until { !sheet.busy }
+        check(sheet.pendingMods == nil && sheet.rows.contains { $0.name == "Alpha" } && !sheet.rows.contains { $0.name == "Beta" },
+              "Adding one variant installs exactly that mod")
+        check(scope.active == 0 && !sheet.importFailed, "File access is balanced after ZIP and patch operations")
         let manager = FileImporterManager.shared
         let presenter = AppAlerts.presenter!
         var completions = 0
@@ -444,7 +505,7 @@ TESTS = r'''
         controller.isRunning = .stopped
         controller.sync()
         check(scope.active == 0 && scope.total == opened + 4, "Going back from the wait releases the selected file")
-        print("Completed \(count) session and picker checks.")
+        print("Completed \(count) session, settings and picker checks.")
     }
 }
 '''

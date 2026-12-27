@@ -40,10 +40,88 @@ index f172eb6d0ed1aa4b7c3c270239daaa47cb676663..2ed12aab909fda3f7239f1031c4f3508
      
      public func setupController() {
 diff --git a/src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift b/src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift
-index 2a6b3c7246d235a37caed099413b4d6393247065..243892aa2b34da3461335504ac06e3c3698737e9 100644
+index 2a6b3c7246d235a37caed099413b4d6393247065..bad8b7cf6e24940c0d26aeeaddf1c5fad0d68ba8 100644
 --- a/src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift
 +++ b/src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift
-@@ -75,6 +75,7 @@ class ControllerManager: ObservableObject {
+@@ -10,8 +10,54 @@ import Combine
+ import GameController
+ import SwiftUI
+ 
++// Player slots are indexed 0...7. The native handheld index is separate.
++// A nil manual choice follows connected controllers. An empty choice means
++// the user explicitly selected the keyboard.
++nonisolated struct ControllerRoster {
++    static let capacity = 8
++    private(set) var manual: [String]?
++
++    func available(_ controllers: [String], selected: [String]) -> [String] {
++        guard selected.count < Self.capacity else { return [] }
++        return controllers.filter { !selected.contains($0) }
++    }
++
++    mutating func add(_ id: String, current: [String], connected: [String]) -> [String] {
++        guard available(connected, selected: current).contains(id) else { return current }
++        let next = current + [id]
++        manual = next
++        return next
++    }
++
++    mutating func remove(_ id: String, current: [String]) -> [String] {
++        guard current.contains(id) else { return current }
++        let next = current.filter { $0 != id }
++        manual = next
++        return next
++    }
++
++    mutating func refresh(physical: [String], virtualID: String, allowVirtual: Bool,
++                          current: [String], editing: Bool) -> [String] {
++        let known = Set(physical + [virtualID])
++        if let chosen = manual {
++            let present = chosen.filter { known.contains($0) }
++            if chosen.isEmpty || !present.isEmpty {
++                manual = present
++                return present
++            }
++            // The last explicitly chosen pad disconnected. Restore a usable default.
++            manual = nil
++        } else if editing {
++            let present = current.filter { known.contains($0) }
++            if current.isEmpty || !present.isEmpty { return present }
++        }
++        if physical.isEmpty { return allowVirtual ? [virtualID] : [] }
++        return Array(physical.prefix(Self.capacity))
++    }
++}
++
+ class ControllerManager: ObservableObject {
+-    static var shared = ControllerManager()
++    static let shared = ControllerManager()
+     let virtualController = BaseController(nativeController: nil)
+     @AppStorage("isVirtualController") var isVCA: Bool = true
+     
+@@ -20,7 +66,8 @@ class ControllerManager: ObservableObject {
+     private var _privAllControllers: [BaseController] = []
+     @Published var allControllers: [BaseController] = []
+     
+-    @Published var selectedControllers: [String] = [] {
++    private var roster = ControllerRoster()
++    @Published private(set) var selectedControllers: [String] = [] {
+         didSet { refreshMotion() }
+     }
+     private var attachedControllerIds: Set<String> = []
+@@ -52,11 +99,9 @@ class ControllerManager: ObservableObject {
+     
+     
+     func refreshControllersList(_ inGameSelector: Bool = false) {
+-        let nativeSettingsManager: NativeSettingsManager = .shared
+         let connectedNativeControllers = GCController.controllers()
+         let connectedSet = Set(connectedNativeControllers)
+         let steamControllers = Thread.isMainThread ? SteamControllerBackend.shared.controllers : DispatchQueue.main.sync { SteamControllerBackend.shared.controllers }
+-        let previousSelection = selectedControllerIdsSnapshot()
+         
+         controllerQueue.async(flags: .barrier) { [weak self] in
+             guard let self = self else { return }
+@@ -75,6 +120,7 @@ class ControllerManager: ObservableObject {
              }
              
              for controller in controllersToRemove {
@@ -51,7 +129,53 @@ index 2a6b3c7246d235a37caed099413b4d6393247065..243892aa2b34da3461335504ac06e3c3
                  controller.cleanup()
                  self._privAllControllers.removeAll { $0 === controller }
              }
-@@ -160,8 +161,9 @@ class ControllerManager: ObservableObject {
+@@ -103,27 +149,17 @@ class ControllerManager: ObservableObject {
+             
+             self._privAllControllers = virtualControllers + physical
+             
+-            // Full Keyboard Support may come eventually, i'm just too lazy :3
+-            // _privAllControllers.append(KBController()) // This was just an experiment, yes it did work, no i'm not bothered to fully implement it.
+-            
+-            
+-            let physicalControllers = self._privAllControllers.prefix(7).filter { !$0.virtual }.compactMap(\.id) as [String]
+-            let controllers = Array(self._privAllControllers.prefix(7))
+-            
+-            let selectedControllerIds: [String]
+-            
+-            if inGameSelector {
+-                let known = Set(self._privAllControllers.map(\.id))
+-                selectedControllerIds = previousSelection.filter { known.contains($0) }
+-            } else if !nativeSettingsManager.virtualControllerOffDefault(ProcessInfo.processInfo.isiOSAppOnMac).value {
+-                selectedControllerIds = physicalControllers.isEmpty ? [self.virtualController.id] : physicalControllers
+-            } else {
+-                selectedControllerIds = physicalControllers
+-            }
+-            
+-            // RyujinxController.shared.isRunning.isRunning(
+-            
++            let controllers = self._privAllControllers
++
+             DispatchQueue.main.async {
++                // Use the choice at publication time. Changes made while the
++                // controller queue was enumerating devices must survive.
++                let current = self.selectedControllers
++                let allowVirtual = !NativeSettingsManager.shared.virtualControllerOffDefault(ProcessInfo.processInfo.isiOSAppOnMac).value
++                let selectedControllerIds = self.roster.refresh(
++                    physical: physical.map(\.id), virtualID: self.virtualController.id,
++                    allowVirtual: allowVirtual, current: current, editing: inGameSelector
++                )
+                 self.allControllers = controllers
+                 self.selectedControllers = selectedControllerIds
+                 self.hasPhysicalController = controllers.contains { !$0.virtual }
+@@ -153,15 +189,16 @@ class ControllerManager: ObservableObject {
+             
+             var playerIndex = 0
+             
+-            for controllerId in selectedControllerIds {
++            for controllerId in selectedControllerIds.prefix(ControllerRoster.capacity) {
+                 guard let cont = _privAllControllers.first(where: { $0.id == controllerId }) else { continue }
+                 
+                 if cont.controllerType != config.controllerType(for: playerIndex) {
                      cont.controllerType ?= config.controllerType(for: playerIndex)
                  }
                  
@@ -63,6 +187,85 @@ index 2a6b3c7246d235a37caed099413b4d6393247065..243892aa2b34da3461335504ac06e3c3
                  
                  playerIndex += 1
              }
+@@ -212,28 +249,11 @@ class ControllerManager: ObservableObject {
+         }
+     }
+     
+-    func controllerAndIndexForString(_ id: String) -> (BaseController, Int)? {
+-        return controllerQueue.sync {
+-            guard let controller = _privAllControllers.first(where: { $0.id == id }),
+-                  let index = _privAllControllers.firstIndex(where: { $0.id == id }) else {
+-                return nil
+-            }
+-            return (controller, index)
+-        }
+-    }
+-    
+-    func controllerForString(_ id: String) -> BaseController? {
+-        return controllerQueue.sync {
+-            return _privAllControllers.first(where: { $0.id == id })
+-        }
+-    }
+-    
+-    func firstControllerForName(_ name: String) -> BaseController? {
+-        return controllerQueue.sync {
+-            return _privAllControllers.first(where: { $0.nativeController?.vendorName ?? UUID().uuidString == name })
+-        }
++    var availableControllers: [BaseController] {
++        let available = Set(roster.available(allControllers.map(\.id), selected: selectedControllers))
++        return allControllers.filter { available.contains($0.id) }
+     }
+-    
++
+     func hasVirtualController() -> Bool {
+         let selectedControllerIds = selectedControllerIdsSnapshot()
+         
+@@ -307,15 +327,16 @@ class ControllerManager: ObservableObject {
+         }
+     }
+     
+-    func toggleController(_ baseController: BaseController) {
+-        DispatchQueue.main.async { [weak self] in
+-            guard let self = self else { return }
+-            
+-            if let index = self.selectedControllers.firstIndex(where: { $0 == baseController.id }) {
+-                self.selectedControllers.remove(at: index)
+-            } else {
+-                self.selectedControllers.append(baseController.id)
+-            }
+-        }
++    @MainActor
++    func addController(_ controller: BaseController) {
++        let current = selectedControllers
++        let connected = allControllers.map(\.id)
++        selectedControllers = roster.add(controller.id, current: current, connected: connected)
++    }
++
++    @MainActor
++    func removeController(_ controller: BaseController) {
++        let current = selectedControllers
++        selectedControllers = roster.remove(controller.id, current: current)
+     }
+ }
+diff --git a/src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift b/src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift
+index 0686c85d2c8bb47ddebacaf2d6c84daad32019b6..07c7680579b27129c3427fa508f4a0673584c3b3 100644
+--- a/src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift
++++ b/src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift
+@@ -44,12 +44,8 @@ final class MenuNavigator {
+         .B: .cancel,
+     ]
+     
+-    deinit {
+-        for controller in attached {
+-            controller.endMenuNavigation()
+-        }
+-    }
+-    
++    // ControllerManager calls stop() on the main actor before
++    // releasing its only navigator. Never detach handlers in deinit.
+     func start(_ onNavigate: @escaping (MenuNavigation) -> Void) {
+         handler = onNavigate
+         
 diff --git a/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift b/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
 index fed7cb837d2ea90397833bf67b475d4b4856a41c..02ec0740e611930c985c8532a82a2da9cb49e66e 100644
 --- a/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
@@ -369,10 +572,27 @@ index f477968f7560a9fb244ea04bf590a29978ce2a4c..8b2e0d2d4d0d78b05311af6c6e1cdf6e
  
  fileprivate extension Array where Element == String {
 diff --git a/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift b/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift
-index 03e896bbdceadf5eee16c3237c01d4c48a2c41fa..f29d01a016478b6ff2541a723f71c208d123ae48 100644
+index 03e896bbdceadf5eee16c3237c01d4c48a2c41fa..fdb26590b33457d49fa28a36f90036ea3a974a2c 100644
 --- a/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift
 +++ b/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift
-@@ -152,7 +152,8 @@ struct InGameConfigView: View {
+@@ -123,13 +123,11 @@ struct InGameConfigView: View {
+                         ControllerRow(index: index, controllerId: entry.id, controllerManager: controllerManager)
+                     }
+                 }
+-                if hasAvailableControllers {
++                if !controllerManager.availableControllers.isEmpty {
+                     Menu {
+-                        ForEach(controllerManager.allControllers.filter {
+-                            !contains(controllerManager.selectedControllers, value: $0)
+-                        }) { controller in
++                        ForEach(controllerManager.availableControllers) { controller in
+                             Button(controller.name) {
+-                                controllerManager.selectedControllers.append(controller.id)
++                                controllerManager.addController(controller)
+                             }
+                         }
+                     } label: {
+@@ -152,20 +150,12 @@ struct InGameConfigView: View {
          }
          .padding(.top)
          .onAppear {
@@ -382,6 +602,19 @@ index 03e896bbdceadf5eee16c3237c01d4c48a2c41fa..f29d01a016478b6ff2541a723f71c208
          }
          .onDisappear {
              controllerManager.refreshControllersList(true)
+         }
+     }
+     
+-    private var hasAvailableControllers: Bool {
+-        !ControllerManager.shared.allControllers
+-            .filter { !contains(ControllerManager.shared.selectedControllers, value: $0) }
+-            .isEmpty
+-    }
+-    
+-    func contains(_ array: [String], value: BaseController) -> Bool {
+-        array.contains { $0 == value.id }
+-    }
+ }
 diff --git a/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerMappingView.swift b/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerMappingView.swift
 index 379b2fd2bea9fc46b1babf9c9675b17f2a5408b9..e1b801aa13e56fce77636f5e5a0b0fe263589be4 100644
 --- a/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerMappingView.swift
@@ -397,3 +630,29 @@ index 379b2fd2bea9fc46b1babf9c9675b17f2a5408b9..e1b801aa13e56fce77636f5e5a0b0fe2
                      Toggle("Controller Motion", isOn: $mapping.motionEnabled)
                  }
              } footer: {
+diff --git a/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerRow.swift b/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerRow.swift
+index 20f8e252f5159b397046987305a87ecd12f444dd..577bfd691cabdf76b7f7a92ef070b314ef709eb9 100644
+--- a/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerRow.swift
++++ b/src/MeloNX/MeloNX/UI/Main/Settings/Elements/Controller/ControllerRow.swift
+@@ -16,11 +16,7 @@ struct ControllerRow: View {
+     @State private var showingMapping = false
+ 
+     private var controller: BaseController? {
+-        controllerManager.controllerAndIndexForString(controllerId)?.0
+-    }
+-
+-    private var controllerIndex: Int? {
+-        controllerManager.controllerAndIndexForString(controllerId)?.1
++        controllerManager.allControllers.first { $0.id == controllerId }
+     }
+ 
+     var body: some View {
+@@ -47,7 +43,7 @@ struct ControllerRow: View {
+                     .accessibilityLabel("Controller Settings")
+ 
+                     Button {
+-                        controllerManager.toggleController(controller)
++                        controllerManager.removeController(controller)
+                     } label: {
+                         Image(systemName: "xmark.circle.fill")
+                             .foregroundColor(.secondary)

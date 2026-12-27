@@ -60,7 +60,20 @@ func verifyLoosePatches() throws {
     try mkdir(original.appendingPathComponent("exefs"))
     try patchData.write(to: original.appendingPathComponent("exefs/1.0.1.pchtxt"))
     func importItem(_ item: URL) throws -> String {
-        try library.importItem(item) { _, _ in throw ModFolderStore.Problem("Unexpected ZIP") }
+        if ["ips", "pchtxt"].contains(item.pathExtension.lowercased()) { return try library.installPatchFile(item) }
+        let area = ModFolderStaging()
+        defer { withExtendedLifetime(area) {} }
+        let choices = try area.copy(item, suggestedName: nil, origin: "Paste", store: library)
+        let result = library.installChoices(choices)
+        guard !result.failed, let message = result.messages.first else { throw ModFolderStore.Problem("Import failed") }
+        return message
+    }
+    func installZIP(_ item: URL, extract: (URL, URL) throws -> Void) throws {
+        let session = ModFolderStaging()
+        defer { withExtendedLifetime(session) {} }
+        let choices = try session.unpack(item, store: library, extract: extract)
+        let result = library.installChoices(choices)
+        guard !result.failed else { throw ModFolderStore.Problem(result.messages.joined()) }
     }
     let message = try importItem(original)
     let recovered = try library.list()
@@ -124,7 +137,7 @@ func verifyLoosePatches() throws {
               "Loose RomFS does not toggle the loose ExeFS patches")
     let zip = incoming.appendingPathComponent("Pack.zip")
     try fixture.write(to: zip)
-    _ = try library.importItem(zip) { _, staging in
+    try installZIP(zip) { _, staging in
         let payload = staging.appendingPathComponent("Wider Mod/exefs")
         try mkdir(payload)
         try mkdir(staging.appendingPathComponent("__MACOSX"))
@@ -132,11 +145,11 @@ func verifyLoosePatches() throws {
     }
     try check(try library.list().rows.contains { $0.name == "Wider Mod" && $0.kind == .named },
               "ZIP with one named folder preserves its name after extraction")
-    _ = try library.importItem(zip) { _, staging in try mkdir(staging.appendingPathComponent("romfs")) }
+    try installZIP(zip) { _, staging in try mkdir(staging.appendingPathComponent("romfs")) }
     try check(try library.list().rows.contains { $0.name == "Pack" && $0.enabled == true },
               "ZIP with root payload takes the archive name")
     try rejects("ZIP extraction failure is reported") {
-        _ = try library.importItem(zip) { _, _ in throw CocoaError(.fileReadCorruptFile) }
+        try installZIP(zip) { _, _ in throw CocoaError(.fileReadCorruptFile) }
     }
     try check(try fm.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasPrefix(".mod-") },
               "Temporary ZIP and file imports are cleaned up")
@@ -156,40 +169,17 @@ func verifyLoosePatches() throws {
 func verifyChoices() throws {
     let home = base.appendingPathComponent("Picker/Documents", isDirectory: true)
     let library = ModFolderStore(documents: home, titleID: game)
-    try library.prepareImports()
-    try check(try library.localChoices().isEmpty, "A new Mod Imports inbox is empty")
-    let inbox = library.imports
-    try mkdir(inbox.appendingPathComponent("A Mod/romfs"))
-    try mkdir(inbox.appendingPathComponent("Another Mod/exefs"))
-    try mkdir(home.appendingPathComponent("In Documents/exefs"))
-    try mkdir(home.appendingPathComponent("Downloads/From downloads/romfs"))
-    try mkdir(home.appendingPathComponent("Removed Mods/Hidden/exefs"))
+    try mkdir(home)
     try mkdir(home.appendingPathComponent("mods/contents/\(game)/Existing/romfs"))
-    try mkdir(home.appendingPathComponent("games/exefs"))
-    try mkdir(home.appendingPathComponent("Unrelated/Subfolder/romfs"))
-    try mkdir(home.appendingPathComponent("Mod Imports/Not a mod"))
-    let local = try library.localChoices()
-    try check(Set(local.map(\.name)) == Set(["A Mod", "Another Mod", "In Documents", "From downloads"]),
-              "App-local rows exclude installed mods, games, unrelated paths and backups")
-    var picker = ModFolderStore.Selection()
-    picker.refresh(local)
-    try check(picker.checked.isEmpty && !picker.allSelected, "All folder circles initially unchecked")
-    let first = local.first { $0.name == "A Mod" }!
-    picker.toggle(first)
-    try check(picker.checked.map(\.name) == ["A Mod"] && picker.rows.count == 4,
-              "Tapping a row selects it without navigating")
-    picker.toggle(first)
-    try check(picker.checked.isEmpty, "A second tap clears the checkmark")
-    picker.toggleAll()
-    try check(picker.checked.count == 4 && picker.allSelected, "Select All checks every visible folder")
-    picker.toggleAll()
-    try check(picker.selected.isEmpty, "Clear All removes every checkmark")
-    picker.toggle(first)
-    picker.refresh(try library.localChoices())
-    try check(picker.checked.map(\.name) == ["A Mod"], "Selections survive returning from Files")
-    try fm.removeItem(at: first.url)
-    picker.refresh(try library.localChoices())
-    try check(picker.checked.isEmpty && picker.selected.isEmpty, "Vanished local folders lose stale selections")
+    let installed = home.appendingPathComponent("mods/contents/\(game)")
+    try rejects("The patch-file action rejects a directory") { _ = try library.installPatchFile(installed) }
+    let fake = incoming.appendingPathComponent("fake.ips")
+    try mkdir(fake)
+    try rejects("The patch-file action rejects a directory with a patch extension") { _ = try library.installPatchFile(fake) }
+    let text = incoming.appendingPathComponent("not a patch.txt")
+    try fixture.write(to: text)
+    try rejects("Unrelated files cannot enter through Add Patch File") { _ = try library.installPatchFile(text) }
+    try check(!fm.fileExists(atPath: home.appendingPathComponent("Mod Imports").path), "No import inbox is created")
     let pack = incoming.appendingPathComponent("Pack/contents/\(game)")
     try mkdir(pack.appendingPathComponent("One/exefs"))
     try fixture.write(to: pack.appendingPathComponent("One/exefs/one.ips"))
@@ -209,12 +199,18 @@ func verifyChoices() throws {
               "Cancelling releases only the staged copies")
     let stage = ModFolderStaging()
     let shared = try stage.copy(pack, suggestedName: nil, origin: "Files", store: library)
-    picker.append(shared)
-    picker.append(shared)
-    picker.toggle(shared[1])
-    picker.refresh(try library.localChoices())
-    try check(picker.checked.map(\.name) == ["Two"] && picker.rows.count == 5,
-              "Repeated callbacks and local refresh leave each shared row once")
+    var picker = ModFolderStore.Selection(rows: shared)
+    try check(picker.checked.isEmpty, "A multi-mod pack starts with no variants selected")
+    picker.set(shared[0], selected: true)
+    picker.set(shared[0], selected: true)
+    try check(picker.checked.map(\.name) == ["One"], "Repeated enable events do not invert the selected mod")
+    picker.set(shared[0], selected: false)
+    try check(picker.checked.isEmpty, "Clearing one mod leaves nothing to install")
+    picker.toggleAll()
+    try check(picker.checked.count == 2 && picker.allSelected, "Select All checks every named mod")
+    picker.toggleAll()
+    try check(picker.selected.isEmpty, "Clear All removes every selection")
+    picker.set(shared[1], selected: true)
     try fm.removeItem(at: pack)
     let result = library.installChoices(picker.checked)
     let rows = try library.list().rows
@@ -231,8 +227,8 @@ func verifyChoices() throws {
     try rejects("A foreign title ID cannot be imported as a named folder") {
         _ = try stage.copy(foreign, suggestedName: "Mod", origin: "Files", store: library)
     }
-    try rejects("A foreign title ID is rejected on the direct import route too") {
-        _ = try library.importItem(foreign) { _,_ in }
+    try rejects("A foreign title ID is rejected in a ZIP as well") {
+        _ = try library.offeredFolders(foreign, origin: "ZIP")
     }
     try rejects("An unreadable selection cannot install a partial directory") {
         _ = try stage.copy(pack, suggestedName: "Gone", origin: "Files", store: library)
@@ -242,6 +238,13 @@ func verifyChoices() throws {
     let original = try stage.copy(temporary, suggestedName: "Łąka 21'9", origin: "Paste", store: library)
     try check(original.map(\.name) == ["Łąka 21'9"] && !library.installChoices(original).failed,
               "A temporary item provider keeps a Unicode name and apostrophe")
+    let single = incoming.appendingPathComponent("Leaf.zip")
+    let bare = try stage.unpack(single, store: library) { _, directory in
+        try fixture.write(to: directory.appendingPathComponent("leaf.ips"))
+    }
+    let leaf = library.installChoices(bare)
+    try check(try !leaf.failed && library.list().rows.contains { $0.name == "leaf.ips" && $0.enabled == true },
+              "A ZIP with a single loose IPS keeps its filename and receives a switch")
     let archive = incoming.appendingPathComponent("Theme.zip")
     let expanded = try stage.unpack(archive, store: library) { _, directory in
         try mkdir(directory.appendingPathComponent("Theme A/exefs"))

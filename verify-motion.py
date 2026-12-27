@@ -416,7 +416,49 @@ def swift_harness(repo):
     static func bindable(id: String) -> VirtualControllerButton? { Self(rawValue: id) }
 }
 '''
-    return STUBS + "\n" + constants + "\n" + button_stub + clean(model) + clean(motion) + TESTS
+    manager = (repo / (APP + "Core/Controllers/ControllerManager.swift")).read_text(encoding="utf-8")
+    roster = manager[manager.index("nonisolated struct ControllerRoster"):manager.index("class ControllerManager:")]
+    assert "prefix(7)" not in manager and "self.roster.refresh(" in manager
+    assert manager.index("menuNavigator?.stop()") < manager.index("menuNavigator = nil")
+    return STUBS + "\n" + constants + "\n" + button_stub + clean(model) + clean(motion) + roster + TESTS + ROSTER_TESTS
+
+
+ROSTER_TESTS = r'''
+func testPlayerSlots() {
+    let pads = (1...10).map { "Pad \($0)" }
+    let virtual = "Touch"
+    var roster = ControllerRoster()
+    func scan(_ physical: [String], _ current: [String], _ allowVirtual: Bool = true, _ editing: Bool = false) -> [String] {
+        roster.refresh(physical: physical, virtualID: virtual, allowVirtual: allowVirtual, current: current, editing: editing)
+    }
+    require(scan([], []) == [virtual], "No physical pads should fall back to touch")
+    require(scan([], [], false).isEmpty, "A disabled virtual default uses keyboard")
+    for n in 1...10 {
+        let connected = Array(pads.prefix(n))
+        require(scan(connected, []) == Array(connected.prefix(8)), "Physical player slot count \(n)")
+    }
+    let eight = scan(pads, [])
+    require(roster.available(pads + [virtual], selected: eight).isEmpty, "Eight players exhaust all slots")
+    require(roster.add(virtual, current: eight, connected: pads + [virtual]) == eight, "Reject a ninth player")
+    var chosen = roster.remove(pads[0], current: eight)
+    chosen = roster.add(virtual, current: chosen, connected: pads + [virtual])
+    require(chosen == Array(pads[1..<8]) + [virtual], "Touch can occupy an explicitly available slot")
+    require(scan(Array(pads.reversed()), chosen) == chosen, "A reconnect cannot reorder existing players")
+    require(scan([pads[3], pads[7]], chosen) == [pads[3], pads[7], virtual], "Disconnect removes stale IDs only")
+    roster = ControllerRoster()
+    chosen = roster.add(pads[2], current: [], connected: pads)
+    require(roster.add(pads[2], current: chosen, connected: pads) == chosen, "Repeated add is idempotent")
+    require(roster.add("Missing", current: chosen, connected: pads) == chosen, "A stale menu item cannot add a disconnected pad")
+    require(scan(pads, [], true, true) == chosen, "A pending refresh sees the latest explicit selection")
+    require(scan([], chosen) == [virtual], "Disconnecting the last selected pad restores the default")
+    require(scan([pads[0]], [virtual]) == [pads[0]], "New physical controller resumes automatic selection")
+    chosen = roster.remove(pads[0], current: [pads[0]])
+    require(scan(pads, chosen).isEmpty && scan([], chosen).isEmpty, "An explicit keyboard-only choice survives hot plug")
+    require(roster.remove(pads[0], current: []).isEmpty, "A repeated removal cannot add a player")
+    print("PASS: eight player slots, hot plug, keyboard-only choice, stale UI events and controller order")
+}
+testPlayerSlots()
+'''
 
 
 def main():

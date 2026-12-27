@@ -1,31 +1,28 @@
 # MeloNX device motion and mod manager test build
 
-This branch builds an unsigned MeloNX 2.7 IPA for personal signing and testing. It applies the original motion patch, then the mod manager, loader, add-on, controller and session fixes. The workflow accepts only the pinned upstream commit and tree.
+This branch builds an unsigned iOS Release IPA from the pinned MeloNX 2.7 source. It adds device motion, updates the mod manager and native patch loader, and includes fixes for controller selection, add-ons, settings and game sessions.
 
-## Try the mod manager
+## Add a mod
 
-Open a game's **Mod Manager → + → Add Mod Folder**. Tap the gray circle or the folder name in MeloNX to select it. A blue checkmark shows which folders will be installed. **Add** imports only checked folders. **Cancel** discards temporary copies. Choose the outer folder containing `exefs` or `romfs`.
+Open the game's **Mod Manager**. The **+** menu has two file actions. Paste is on the manager screen under **Add a mod**.
 
-- In Files, touch and hold one or more mod folders and choose **Copy**. Tap **Paste** in MeloNX on iOS 16 or newer. You can also drag folders into the list.
-- For a local inbox, tap **Open Mod Imports in Files**. Copy your folders into `MeloNX/Mod Imports`, then switch back to MeloNX. The list refreshes when the app returns to the foreground. Pull down to refresh again.
-- **Browse Files** can add a folder from a provider that supports directory access. If the system picker only opens folders or its Open button does nothing, cancel it and use Paste, the local inbox or **Choose from ZIP**. Only iOS controls what appears in the system picker.
-- **Choose from ZIP** lets you select individual mods in a ZIP. Keep the mod folders at the same level inside the pack.
+- **Import ZIP** installs a single mod directly. The ZIP can contain a named mod or a top-level `romfs` or `exefs`. For a pack, select the mods you want by name and tap **Add**. Leave conflicting variants off.
+- **Add Patch File (.pchtxt or .ips)** imports one or more patch files into the game's `exefs` directory.
+- **Copied a folder in Files?** In Files, copy the named mod containing `romfs` or `exefs`. Return to MeloNX and tap **Paste**. A single mod installs immediately. Paste requires iOS 16 or newer.
 
-The manager also has two direct file actions.
+**Show in Files** opens the installed location. You can also copy mods manually to `MeloNX/mods/contents/<title ID>/`. The manager refreshes when the app returns to the foreground. Each named mod gets a switch. Loose patch files under a bare `exefs` get individual switches. The pencil changes a display name while keeping the files in place. Restart the game after changing switches.
 
-- **Import ZIP** accepts one mod with a named outer folder or a top-level `romfs` or `exefs`.
-- **Add Patch File** copies one or more `.pchtxt` or `.ips` files directly into the game's `exefs` folder. This also works for an existing download without creating a ZIP.
+The native loader reads `games/<title ID>/mods.json`. This branch adds portable paths and per-file switches. Older versions can ignore these switches. Existing Swift-only `mods/metadata` files are left untouched. Recheck your selections after changing builds.
 
-Files copied manually under `MeloNX/mods/contents/<title ID>/` are rescanned on return to the app. A named folder with a direct `romfs` or `exefs` payload gets a folder switch. Individual patch files under a bare `exefs` get separate switches. Use the pencil to label a mod without renaming it on disk. Restart the game after changing switches.
+## Other fixes
 
-The loader reads `games/<title ID>/mods.json`. This branch adds per-file patch switches and portable paths for app updates. Older builds can ignore the new switches. Old Swift-only `mods/metadata` files are left untouched. Recheck your selections after changing builds.
-
-The native patch reader accepts lowercase build IDs and zero offset shifts. It skips malformed hex rows and checks NSO offsets after accounting for the header. Tests load Swift-generated settings and verify the resulting bytes in a small synthetic buffer.
+- Controller selection respects the eight player slots and preserves manual choices during refreshes, including a keyboard-only selection. Device motion is shared and the routing tests cover controllers with and without motion.
+- Patch parsing accepts lowercase build IDs and zero offset shifts. The reader skips malformed hex and checks offsets against the program after accounting for the header.
+- Update and DLC imports handle collisions and damaged indexes. Game launch cancellation and file access follow the active session.
+- The settings manager handles scalar Codable preferences that cannot be stored as property lists. Tests exercise archived values, JSON, property lists and per-game resets.
 
 ## Build and verification
 
-Run **Actions → Build MeloNX device motion → Run workflow** on this branch. Automated checks exercise the motion code with simulated sensors, the Swift folder store with temporary files, native loader discovery with Swift-generated settings, ZIP extraction, and update and DLC handling with synthetic inputs. The workflow builds the iOS Release target and verifies the app bundle before packaging. Artifacts expire after seven days.
+Run **Actions → Build MeloNX device motion → Run workflow** on this branch. The workflow verifies the upstream commit and tree, runs Swift and native tests using temporary data, then builds and checks the unsigned IPA. A separate iPhone Simulator job exercises the real manager sheet with a synthetic local pasteboard item and loose patch. Choose **checks_only** to repeat the checks without packaging. Artifacts expire after seven days.
 
-The session tests exercise launch cancellation, repeated scans, folder access and picker callbacks using test doubles. A temporary iPhone Simulator app runs the actual mod sheet against synthetic folders and a local pasteboard item. The simulator tests cover cancel, multi-selection, selective installation, paste, a switch and renaming. The checks-only workflow option skips packaging when repeating tests.
-
-Back up app data before testing. The build is unsigned. Picker behavior with your signing setup, motion hardware and in-game results need verification on a signed device.
+Back up your app data before testing. The simulator host uses a test ZIP adapter. A separate native test exercises ZIP extraction. Physical sensors, external file providers, signing and gameplay still need device testing.
